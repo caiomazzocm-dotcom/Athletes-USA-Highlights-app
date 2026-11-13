@@ -2521,9 +2521,13 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
   const[sceneSeen,setSceneSeen]=useState({});const sceneSeenRef=useRef(sceneSeen);sceneSeenRef.current=sceneSeen;
   /* ═══ FRAMES ═══ Each video's real frame rate (by videoId), measured once and
      remembered. Cuts, trims and frame steps land on that video's frames. */
-  const[fpsMap,setFpsMap]=useState(()=>{try{return JSON.parse(localStorage.getItem("aua_fps")||"{}");}catch(e){return{};}});
+  const[fpsMap,setFpsMap]=useState(()=>{try{return JSON.parse(localStorage.getItem("aua_fps2")||"{}");}catch(e){return{};}});
+  /* exact frame times per video (see FRAME TIMES): read again each session — it is a
+     few small reads — while the checked time shift is remembered (aua_ftab) */
+  const ftabRef=useRef({});const[ftabV,setFtabV]=useState(0);
+  const ftabOffRef=useRef(null);if(!ftabOffRef.current){try{ftabOffRef.current=JSON.parse(localStorage.getItem("aua_ftab")||"{}");}catch(e){ftabOffRef.current={};}}
   const fpsMapRef=useRef(fpsMap);fpsMapRef.current=fpsMap;const fpsBusyRef=useRef(new Set());
-  useEffect(()=>{try{localStorage.setItem("aua_fps",JSON.stringify(fpsMap));}catch(e){}},[fpsMap]);
+  useEffect(()=>{try{localStorage.setItem("aua_fps2",JSON.stringify(fpsMap));}catch(e){}},[fpsMap]);
   /* each video's size (by videoId) — below 720p a clip gets a quality warning */
   const[resMap,setResMap]=useState(()=>{try{return JSON.parse(localStorage.getItem("aua_vres")||"{}");}catch(e){return{};}});
   const resMapRef=useRef(resMap);resMapRef.current=resMap;const resBusyRef=useRef(new Set());
@@ -2545,7 +2549,8 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
   const fpsOf=c=>{const f=c&&c.videoId&&fpsMapRef.current[c.videoId];return f?exactFps(f):null;};
   /* "floor": the start of the frame being shown at t (where a cut goes);
      "round": the nearest frame boundary (where a dragged edge lands) */
-  const snapF=(c,t,mode)=>{const f=fpsOf(c);if(!f)return t;return(mode==="floor"?Math.floor(t*f+1e-4):Math.round(t*f))/f;};
+  const gridOf=c=>{if(!c||!c.videoId||c.kind==="image")return null;const tb=ftabRef.current[c.videoId];if(tb)return tb;const f=fpsOf(c);return f?{f}:null;};
+  const snapF=(c,t,mode)=>{const g=gridOf(c);return g?fSnap(g,t,mode):t;};
   /* The playhead sits just inside the frame it shows (2 ms after its start), so the
      line lines up with that frame's tick and a cut there starts on that frame. */
   const FRAME_IN=0.002;
@@ -2892,10 +2897,17 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
       v.addEventListener("loadedmetadata",done,{once:true});v.addEventListener("error",()=>resBusyRef.current.delete(c.videoId),{once:true});v.src=c.url;}));
     const todo=new Map();
     tracks.forEach(t=>t.clips.forEach(c=>{if(c.kind==="image"||!c.url||!c.videoId)return;
-      if(fpsMapRef.current[c.videoId]||fpsBusyRef.current.has(c.videoId))return;todo.set(c.videoId,c.url);}));
+      if(c.videoId in ftabRef.current||fpsBusyRef.current.has(c.videoId))return;todo.set(c.videoId,c.url);}));
     if(!todo.size)return;
     todo.forEach((_u,id)=>fpsBusyRef.current.add(id));
-    (async()=>{for(const[id,u]of todo){const f=await measureFps(u);fpsBusyRef.current.delete(id);if(f)setFpsMap(p=>({...p,[id]:f}));}})();
+    (async()=>{for(const[id,u]of todo){
+      const r=await videoFrames(u,ftabOffRef.current[id]);fpsBusyRef.current.delete(id);
+      /* nothing readable (a hidden tab, a video still loading): try again later */
+      if(!r)continue;
+      ftabRef.current[id]=r.table||null;
+      if(r.table&&ftabOffRef.current[id]!==r.off){ftabOffRef.current[id]=r.off;try{localStorage.setItem("aua_ftab",JSON.stringify(ftabOffRef.current));}catch(e){}}
+      if(fpsMapRef.current[id]!==r.fps)setFpsMap(p=>({...p,[id]:r.fps}));
+      setFtabV(x=>x+1);}})();
   },[tracks]);
 
   const safeLogout=()=>{if(exporting){if(!confirm("An export is still running. Leave the Studio and cancel it?"))return;exportCancelRef.current=true;}onLogout();};
@@ -3040,16 +3052,73 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
      control. SPOT_RGB is the same colour for canvas rgba() in the export renderer. */
   const SPOT_COLOR=C.blue;
   const SPOT_RGB="59,130,246";
+  /* A "Spotlight only" tag never stops the video: duration stays 0 (that is what
+     freezes the picture) and showDur is how long the circle shows. Resizing one used
+     to write to duration — which turned it into a freeze. */
+  const isOverlay=tg=>!!tg&&tg.type!=="freeze"&&!(tg.duration>0);
+  const ovDur=tg=>tg.showDur>0?tg.showDur:TAG_OVERLAY_DUR;
   const findOverlayTag=useCallback((clip,ph)=>{
     if(!clip)return null;
     const fo=freezeOffset(clip,ph);
     const srcT=clip.clipStart+(ph-clip.trackStart-fo);
     for(const tg of tagTrack.clips){
       if(tg.clipId!==clip.id||tg.duration>0)continue; /* only zero-duration (non-freeze) tags */
-      if(srcT>=tg.sourceTime&&srcT<tg.sourceTime+TAG_OVERLAY_DUR)return tg;
+      if(srcT>=tg.sourceTime&&srcT<tg.sourceTime+ovDur(tg))return tg;
     }
     return null;
   },[tagTrack,freezeOffset]);
+  /* preview frame (x,y in %) ↔ the video's own picture (u,v: 0–1), through the clip's
+     zoom and pan at that moment */
+  const spotRect=(clip,srcT)=>{const r=resMapRef.current[clip.videoId]||{w:16,h:9};const pr=propsAt(clipPropsRef.current[clip.id]||{},srcT);return videoRect(r.w,r.h,16,9,pr.scale||1,pr.panX||0,pr.panY||0);};
+  const toUV=(clip,srcT,x,y)=>{const t=spotRect(clip,srcT);return[Math.max(0,Math.min(1,(x/100*16-t.dx)/t.dw)),Math.max(0,Math.min(1,(y/100*9-t.dy)/t.dh))];};
+  const tagXY=(tg,clip,srcT)=>{const q=clip&&spotPathAt(tg,srcT);if(!q)return{x:tg.spotX||50,y:tg.spotY||50};
+    const t=spotRect(clip,srcT);return{x:(t.dx+q[0]*t.dw)/16*100,y:(t.dy+q[1]*t.dh)/9*100};};
+  const[spotBusy,setSpotBusy]=useState(null);
+  const patchTag=(id,fn)=>setTagTrack(p=>({...p,clips:p.clips.map(c=>c.id===id?fn(c):c)}));
+  /* Follow the player under a Spotlight-only tag. opt.from {t,u,v}: re-follow from that
+     frame on (after the circle was dragged there); otherwise follow whatever part of
+     the tag's length has no path yet — all of it for a new tag, the added part after
+     a resize. */
+  const followTag=async(tagId,opt={})=>{
+    const tg=tagTrackRef.current.clips.find(c=>c.id===tagId);if(!tg||!isOverlay(tg))return;
+    const clip=tracksRef.current.flatMap(t=>t.clips).find(c=>c.id===tg.clipId);if(!clip||!clip.url||clip.kind==="image")return;
+    const g=gridOf(clip),st=Math.max(clip.clipStart,tg.sourceTime),en=Math.min(clip.clipEnd,tg.sourceTime+ovDur(tg));
+    const rel=q=>[+(q[0]-tg.sourceTime).toFixed(4),+q[1].toFixed(4),+q[2].toFixed(4)];
+    /* take the jitter of whole-pixel steps out */
+    const smooth=a=>a.map((q,i)=>i===0||i===a.length-1?q:[q[0],(a[i-1][1]+2*q[1]+a[i+1][1])/4,(a[i-1][2]+2*q[2]+a[i+1][2])/4]);
+    setSpotBusy(tagId);
+    try{
+      let path=(tg.path||[]).slice(),leftAt=null;
+      const run=async(t0,t1,u,v)=>{const r=await trackPlayer(clip.url,g,t0,t1,u,v);return{pts:smooth(r.pts).map(rel),left:r.left};};
+      if(opt.from){path=path.filter(q=>tg.sourceTime+q[0]<opt.from.t-1e-4);const r=await run(opt.from.t,en,opt.from.u,opt.from.v);path=[...path,...r.pts];if(r.left)leftAt=path[path.length-1][0];}
+      else if(!path.length){const[u,v]=toUV(clip,st,tg.spotX||50,tg.spotY||50);const r=await run(st,en,u,v);path=r.pts;if(r.left)leftAt=path[path.length-1][0];}
+      else{const a=path[0],z=path[path.length-1];
+        if(tg.sourceTime+a[0]>st+0.08){const r=await run(tg.sourceTime+a[0],st,a[1],a[2]);path=[...r.pts.reverse().slice(0,-1),...path];}
+        if(tg.sourceTime+z[0]<en-0.08){const r=await run(tg.sourceTime+z[0],en,z[1],z[2]);path=[...path,...r.pts.slice(1)];if(r.left)leftAt=path[path.length-1][0];}}
+      /* the tag may have been resized again while this ran: times are kept relative to where it starts now */
+      const now=tagTrackRef.current.clips.find(c=>c.id===tagId);if(!now)return;const sh=now.sourceTime-tg.sourceTime;
+      /* the camera panned away from him: the spotlight ends where he leaves the picture */
+      const cutTo=leftAt!=null?Math.max(0.2,leftAt-sh+0.03):null;
+      patchTag(tagId,c=>({...c,held:undefined,path:path.map(q=>[+(q[0]-sh).toFixed(4),q[1],q[2]]),...(cutTo!=null&&cutTo<ovDur(c)?{showDur:+cutTo.toFixed(3)}:{})}));
+      if(cutTo!=null)setNotice(`${tg.playerName} leaves the picture after ${cutTo.toFixed(1)}s (the camera moves away) — the spotlight ends there.`);
+      return{left:leftAt!=null};
+    }catch(e){setNotice("Couldn't follow the player here ("+((e&&e.message)||"the video's frames can't be read")+") — the spotlight stays where you put it.");}
+    finally{setSpotBusy(b=>b===tagId?null:b);}
+  };
+  /* A new Spotlight-only tag: on a freeze that is already in the video it fits itself
+     to that freeze; on moving footage it follows the player. */
+  const refineSpot=async(tag,clip)=>{
+    if(!clip.url||clip.kind==="image")return;
+    setSpotBusy(tag.id);
+    try{
+      const hold=await holdAt(clip.url,gridOf(clip),tag.sourceTime+0.001,clip.clipStart,clip.clipEnd);
+      if(hold){const len=Math.max(0.2,hold[1]-hold[0]);patchTag(tag.id,c=>({...c,sourceTime:hold[0],showDur:len,path:undefined,held:true}));
+        setNotice(`Spotlight fitted to the freeze that is already in the video (${len.toFixed(1)}s). Drag its edges on the SPOT row to change it.`);setSpotBusy(null);return;}
+    }catch(e){}
+    const fr=await followTag(tag.id);
+    const done=tagTrackRef.current.clips.find(c=>c.id===tag.id);
+    if(done&&done.path&&done.path.length>1&&!(fr&&fr.left))setNotice(`The spotlight follows ${tag.playerName} for ${ovDur(done).toFixed(1)}s. If it slips off, pause on that frame and drag the circle back onto the player.`);
+  };
 
   const findActiveClip=useCallback(ph=>{for(let i=tracks.length-1;i>=0;i--)for(const cl of tracks[i].clips){const rawD=cl.clipEnd-cl.clipStart;
     let fz=clipFreezeDur(cl,tagTrack.clips);
@@ -3119,10 +3188,13 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     if(!clip){console.warn("No video clip at playhead for tag");return;}
     const fo=freezeOffset(clip,start);
     const sourceTime=clip.clipStart+(start-clip.trackStart-fo);
-    const tag={id:uid("tag"),type:"tag",clipId:clip.id,sourceTime,playerId,playerName:player.name,playerColor:playerColor(playerIdx),trackStart:0,duration:0,spotX,spotY,spotScale:SPOT_SCALE_DEFAULT};
+    const tag={id:uid("tag"),type:"tag",clipId:clip.id,sourceTime,playerId,playerName:player.name,playerColor:playerColor(playerIdx),trackStart:0,duration:0,
+      showDur:Math.max(0.2,Math.min(TAG_OVERLAY_DUR,clip.clipEnd-sourceTime)),spotX,spotY,spotScale:SPOT_SCALE_DEFAULT};
     setClipProps(p=>({...p,[tag.id]:{volume:100,scale:1,spotScale:SPOT_SCALE_DEFAULT}}));
     setTagTrack(p=>{const n={...p,clips:[...p.clips,tag]};recalcAll(tracks,n,audioTracks);return n;});
     setSelectedClipId(tag.id);
+    /* once the new tag is in place: fit it to a built-in freeze, or follow the player */
+    setTimeout(()=>refineSpot(tag,clip),60);
   },[pushHist,players,findActiveClip,findActiveTag,freezeOffset,recalcAll,tracks,audioTracks]);
 
   /* ── Add a freeze frame (no spotlight overlay) at the current playhead ── */
@@ -3173,8 +3245,14 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     else setShowTagMenu(true);
   },[addFreeze,players,tagOwnerAt,playhead]);
 
-  const updateTagPos=useCallback((tagId,newX,newY)=>{
-    setTagTrack(p=>({...p,clips:p.clips.map(c=>c.id===tagId?{...c,spotX:Math.max(5,Math.min(95,newX)),spotY:Math.max(5,Math.min(95,newY))}:c)}));
+  /* at {clip,srcT}: for a spotlight that follows the player, dragging it on a frame
+     puts it there from that frame on (the rest is re-followed when the mouse lets go) */
+  const updateTagPos=useCallback((tagId,newX,newY,at)=>{
+    const x=Math.max(5,Math.min(95,newX)),y=Math.max(5,Math.min(95,newY));
+    setTagTrack(p=>({...p,clips:p.clips.map(c=>{if(c.id!==tagId)return c;
+      if(!at||!c.path||!c.path.length)return{...c,spotX:x,spotY:y};
+      const[u,v]=toUV(at.clip,at.srcT,x,y),d=+(at.srcT-c.sourceTime).toFixed(4);
+      return{...c,path:[...c.path.filter(q=>q[0]<d-1e-4),[d,+u.toFixed(4),+v.toFixed(4)]]};})}));
   },[]);
 
   const moveClip=useCallback((from,clipId,newStart,to)=>{pushHist();let mc=null;
@@ -3186,7 +3264,18 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
   },[pushHist,recalcAll,tracks,tagTrack,audioTracks]);
 
   const updateClipEdge=useCallback((trackId,clipId,isLeft,newPos,isAudio=false,isTag=false)=>{
-    if(isTag){
+    const ov=isTag&&tagTrack.clips.find(c=>c.id===clipId);
+    if(ov&&isOverlay(ov)){
+      /* Spotlight only: the right edge sets how long it shows, the left edge when it
+         starts (its end stays). Worked out from where the drag began, so repeated
+         mouse moves don't add up. */
+      const resolved=resolvedTags.find(t=>t.id===clipId),clip=tracks.flatMap(t=>t.clips).find(c=>c.id===ov.clipId);if(!resolved||!clip)return;
+      const end0=ov.sourceTime+ovDur(ov);
+      setTagTrack(p=>({...p,clips:p.clips.map(c=>{if(c.id!==clipId)return c;
+        if(!isLeft)return{...c,showDur:Math.max(0.2,Math.min(TAG_MAX_DUR,clip.clipEnd-ov.sourceTime,newPos-resolved._tlStart))};
+        const st=Math.max(clip.clipStart,end0-TAG_MAX_DUR,Math.min(end0-0.2,ov.sourceTime+(newPos-resolved._tlStart))),sh=st-ov.sourceTime;
+        return{...c,sourceTime:st,showDur:end0-st,path:ov.path&&ov.path.map(q=>[+(q[0]-sh).toFixed(4),q[1],q[2]])};})}));
+    }else if(isTag){
       /* For source-anchored tags, only adjust duration. Left edge does nothing (sourceTime is fixed). Right edge changes duration. */
       if(!isLeft){
         const resolved=resolvedTags.find(t=>t.id===clipId);if(!resolved)return;
@@ -3800,11 +3889,15 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
             cx.filter="none";
             if(drewV)saveHold();else paintHold();
 
-            /* Draw overlay tags (zero-duration) that fall within TAG_OVERLAY_DUR of srcTime */
+            /* Spotlight-only tags showing at srcTime; one that follows the player is
+               drawn where he is on this frame, through the clip's zoom and pan */
             if(seg.overlayTags&&seg.overlayTags.length>0){
               for(const otag of seg.overlayTags){
-                if(srcTime>=otag.sourceTime&&srcTime<otag.sourceTime+TAG_OVERLAY_DUR){
-                  drawSpotlight(otag,1,box);
+                if(srcTime>=otag.sourceTime&&srcTime<otag.sourceTime+ovDur(otag)){
+                  const q=spotPathAt(otag,srcTime);
+                  if(q&&vel.videoWidth){const vr=videoRect(vel.videoWidth,vel.videoHeight,box.w,box.h,pr.scale||1,pr.panX||0,pr.panY||0);
+                    drawSpotlight({...otag,spotX:(vr.dx+q[0]*vr.dw)/box.w*100,spotY:(vr.dy+q[1]*vr.dh)/box.h*100},1,box);}
+                  else drawSpotlight(otag,1,box);
                 }
               }
             }
@@ -3899,8 +3992,9 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     const h=clipHit(selectedClipId);
     if(!h||h.isAudio||h.c.brand||h.c.kind==="image"||!h.c.url)return;
     const c=h.c;sceneCancelRef.current=false;setSceneJob({name:c.name,progress:0});
-    let cuts;
-    try{cuts=await detectSceneCuts(c.url,c.clipStart,c.clipEnd,p=>setSceneJob(j=>j&&{...j,progress:p}),()=>sceneCancelRef.current,h=>setSceneJob(j=>j&&{...j,paused:h}),fpsOf(c)||0);}
+    let cuts,stillAt;
+    try{const r=await detectSceneCuts(c.url,c.clipStart,c.clipEnd,p=>setSceneJob(j=>j&&{...j,progress:p}),()=>sceneCancelRef.current,h=>setSceneJob(j=>j&&{...j,paused:h}),gridOf(c));
+      cuts=r.cuts;const bd=[c.clipStart,...r.cuts,c.clipEnd];stillAt=t=>{for(let i=0;i<bd.length-1;i++)if(t>=bd[i]-1e-6&&t<bd[i+1]-1e-6)return!!r.still[i];return false;};}
     catch(err){setSceneJob(null);setNotice("Split scenes stopped: "+err.message);return;}
     setSceneJob(null);
     if(sceneCancelRef.current)return;
@@ -3914,7 +4008,8 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     const tags=tagTrackRef.current.clips;
     const fzBefore=t=>tags.filter(tg=>tg.clipId===cur.id&&tg.duration>0&&tg.sourceTime>=cur.clipStart&&tg.sourceTime<t).reduce((a,tg)=>a+tg.duration,0);
     const bounds=[cur.clipStart,...inside,cur.clipEnd];
-    const pieces=bounds.slice(0,-1).map((st,i)=>({...cur,id:uid("clip"),scene:undefined,clipStart:st,clipEnd:bounds[i+1],trackStart:cur.trackStart+(st-cur.clipStart)+fzBefore(st)}));
+    const pieces=bounds.slice(0,-1).map((st,i)=>({...cur,id:uid("clip"),scene:undefined,still:stillAt(st)||undefined,clipStart:st,clipEnd:bounds[i+1],trackStart:cur.trackStart+(st-cur.clipStart)+fzBefore(st)}));
+    const nStill=pieces.filter(pc=>pc.still).length;
     const pieceFor=st=>pieces.find(pc=>st>=pc.clipStart&&st<pc.clipEnd)||pieces[pieces.length-1];
     const nextTags={...tagTrackRef.current,clips:tags.map(tg=>tg.clipId===cur.id?{...tg,clipId:pieceFor(tg.sourceTime).id}:tg)};
     setClipProps(p=>{const n={...p};if(p[cur.id])pieces.forEach(pc=>{n[pc.id]=clone(p[cur.id]);});return n;});
@@ -3923,7 +4018,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     if(tr.id===n[0].id)compactV1(nextTags);
     setSelectedClipId(null);
     setSceneSeen(p=>{const n={...p};pieces.forEach(pc=>{n[pc.id]={videoId:pc.videoId||"",name:pc.name,start:pc.clipStart,end:pc.clipEnd,playerId:pc.playerId||"",split:true};});return n;});
-    setNotice(`Split into ${pieces.length} scenes — ⌘Z to undo. Label them with 1–5 or your voice.`);
+    setNotice(`Split into ${pieces.length} scenes — ⌘Z to undo.${nStill?` ${nStill} ${nStill===1?"is a still picture":"are still pictures"} (marked ❄ — "Remove still pictures" at the top right clears them).`:" Label them with 1–5 or your voice."}`);
     /* each scene's still for the library, in the background */
     sceneStills(cur.url,pieces.map(pc=>(pc.clipStart+pc.clipEnd)/2)).then(bs=>bs.forEach((b,i)=>{if(b)storeBlob("sthumb:"+pieces[i].id,b).catch(()=>{});}));
   };
@@ -4205,12 +4300,12 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
   /* Clicking the timeline: zoomed in far enough to see frames, the playhead lands on
      the frame under the mouse (V1's frames), like CapCut. */
   const frameAtTime=t=>{const v1=(tracksRef.current[0]&&tracksRef.current[0].clips)||[],tg=tagTrackRef.current.clips;
-    for(const c of v1){if(c.kind==="image"||!fpsOf(c))continue;
+    for(const c of v1){const g=gridOf(c);if(!g)continue;
       const fz=tg.filter(x=>x.clipId===c.id&&x.sourceTime>=c.clipStart&&x.sourceTime<c.clipEnd).reduce((a,x)=>a+x.duration,0);
       if(t<c.trackStart||t>=c.trackStart+(c.clipEnd-c.clipStart)+fz)continue;
-      const f=exactFps(fpsOf(c)),fo=freezeOffset(c,t),src=c.clipStart+(t-c.trackStart-fo);
+      const fo=freezeOffset(c,t),src=c.clipStart+(t-c.trackStart-fo);
       if(src>=c.clipEnd)return null;/* inside a freeze at the end */
-      const k=Math.floor(src*f+1e-4);return{c,f,k,start:c.trackStart+fo+(k/f-c.clipStart),dur:1/f};}
+      const k=fIdx(g,src),ft=fTime(g,k);return{c,f:g.f,k,start:c.trackStart+fo+(ft-c.clipStart),dur:fTime(g,k+1)-ft};}
     return null;};
 
   /* The pictures for the part of a clip that is on screen. Each tile shows the frame at
@@ -4220,19 +4315,70 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
   const filmTiles=(clip,x,w,clipFreezes)=>{
     if(!clip.url||clip.kind==="image")return null;
     const tw=FILM.w,a=Math.max(0,tlView.l-x-tw),b=Math.min(w,tlView.l+tlView.w-x+tw);if(b<=a)return null;
-    const f=fpsOf(clip),step=tw/zoom,perFrame=f&&step<=2/f,q=Math.pow(2,Math.ceil(Math.log2(Math.max(step,1/64))));
+    const fg=gridOf(clip),f=fg&&fg.f,step=tw/zoom,perFrame=f&&step<=2/f,q=Math.pow(2,Math.ceil(Math.log2(Math.max(step,1/64))));
     const out=[];
     for(let k=Math.floor(a/tw);k*tw<b;k++){
       const o=(k*tw+tw/2)/zoom;let acc=0,src=null;
       for(const fz of clipFreezes){const st=(fz.sourceTime-clip.clipStart)+acc;if(o<st)break;if(o<st+fz.duration){src=fz.sourceTime;break;}acc+=fz.duration;}
       if(src==null)src=clip.clipStart+o-acc;
       src=Math.max(clip.clipStart,Math.min(clip.clipEnd-0.001,src));
-      const t=perFrame?(Math.floor(src*f+1e-4)+0.5)/f:(Math.floor(src/q)+0.5)*q;
+      const fk=perFrame?fIdx(fg,src):0;
+      const t=perFrame?(fTime(fg,fk)+fTime(fg,fk+1))/2:(Math.floor(src/q)+0.5)*q;
       const u=filmGet(clip.url,t);
       if(u)out.push(<img key={k} src={u} alt="" draggable={false} style={{position:"absolute",left:k*tw,top:0,width:tw,height:"100%",objectFit:"cover",pointerEvents:"none"}}/>);}
     return out;};
   /* leftovers of cutting: pieces of a few frames on the video tracks */
   const tinyPieces=React.useMemo(()=>tracks.flatMap(t=>t.clips.filter(c=>!c.brand&&c.kind!=="image"&&(c.clipEnd-c.clipStart)+clipFreezeDur(c,tagTrack.clips)<TINY_PIECE)),[tracks,tagTrack]);
+  /* cut points that are not on a frame start (made before the real frame times were
+     read): each can leave a stray frame of the neighbouring scene */
+  const offFrameCuts=React.useMemo(()=>{const out=[];
+    tracks.forEach(t=>t.clips.forEach(c=>{const g=gridOf(c);if(!g||c.brand||!c.url)return;
+      for(const b of[c.clipStart,c.clipEnd]){if(b<0.001)continue;if(Math.abs(b-fSnap(g,b,"round"))>0.0006){out.push(c.id);break;}}}));
+    return out;},[tracks,fpsMap,ftabV]);
+  const fixCuts=async()=>{
+    const clips=tracksRef.current.flatMap(t=>t.clips).filter(c=>!c.brand&&c.kind!=="image"&&c.url&&gridOf(c));
+    if(!clips.length)return;
+    /* every cut point once per video (two pieces share the cut between them) */
+    const byVid=new Map();
+    clips.forEach(c=>{let e=byVid.get(c.videoId);if(!e)byVid.set(c.videoId,e={url:c.url,grid:gridOf(c),ts:new Set()});
+      if(c.clipStart>0.001)e.ts.add(c.clipStart.toFixed(4));e.ts.add(c.clipEnd.toFixed(4));});
+    const total=[...byVid.values()].reduce((a,e)=>a+e.ts.size,0);let done=0;
+    sceneCancelRef.current=false;setSceneJob({title:"Checking cuts",name:`${total} cut point${total===1?"":"s"}`,progress:0,note:"Looks at the frames around every cut and moves it onto the exact frame."});
+    const fix=new Map();
+    try{for(const[vid,e]of byVid){const ts=[...e.ts].map(Number);
+        const r=await refineCuts(e.url,e.grid,ts,p=>setSceneJob(j=>j&&{...j,progress:(done+p*ts.length)/total}),()=>sceneCancelRef.current);
+        if(!r){setSceneJob(null);return;}
+        ts.forEach((t,i)=>fix.set(vid+"|"+t.toFixed(4),r[i]));done+=ts.length;}}
+    catch(err){setSceneJob(null);setNotice("Checking cuts stopped: "+err.message);return;}
+    setSceneJob(null);
+    /* counted per cut point (two pieces share the cut between them) */
+    let moved=0,onCut=0,minor=0;const newRange={};
+    fix.forEach((f,key)=>{if(Math.abs(Number(key.split("|").pop())-f.t)<0.0006)return;moved++;if(f.onCut)onCut++;else minor++;});
+    if(!moved){setNotice(`Checked ${total} cut point${total===1?"":"s"} — all of them are already exactly on a frame.`);return;}
+    snapHist();
+    const n=tracksRef.current.map(t=>({...t,clips:t.clips.map(c=>{
+      if(c.brand||c.kind==="image"||!c.url||!gridOf(c))return c;
+      const fs=c.clipStart>0.001&&fix.get(c.videoId+"|"+c.clipStart.toFixed(4)),fe=fix.get(c.videoId+"|"+c.clipEnd.toFixed(4));
+      let st=fs?fs.t:c.clipStart,en=fe?fe.t:c.clipEnd;if(en-st<0.02)return c;
+      if(st===c.clipStart&&en===c.clipEnd)return c;
+      newRange[c.id]=[st,en];return{...c,clipStart:st,clipEnd:en};})}));
+    /* a freeze or spotlight sitting on the sliver that moved stays with its clip */
+    const g1=id=>{const c=n.flatMap(t=>t.clips).find(x=>x.id===id);return c&&gridOf(c);};
+    const nt={...tagTrackRef.current,clips:tagTrackRef.current.clips.map(tg=>{const r=newRange[tg.clipId];if(!r)return tg;
+      if(tg.sourceTime<r[0])return{...tg,sourceTime:r[0]};
+      if(tg.sourceTime>=r[1]){const g=g1(tg.clipId);return{...tg,sourceTime:g?fTime(g,fIdx(g,r[1]-0.001)):Math.max(r[0],r[1]-0.03)};}
+      return tg;})};
+    setTagTrack(nt);setTracks(n);recalcAll(n,nt,audioTracksRef.current);compactV1(nt);
+    setNotice(`Checked ${total} cut point${total===1?"":"s"}: ${onCut?`${onCut} moved onto the exact frame where the scene changes`:""}${onCut&&minor?", ":""}${minor?`${minor} nudged onto the nearest frame`:""}. ⌘Z to undo.`);
+  };
+  /* pieces that are one held picture (found by Split scenes): title cards, the
+     athlete's own "this is me" stills */
+  const stillPieces=React.useMemo(()=>tracks.flatMap(t=>t.clips.filter(c=>c.still&&!c.brand)),[tracks]);
+  const removeStillPieces=()=>{if(!stillPieces.length)return;snapHist();const ids=new Set(stillPieces.map(c=>c.id));
+    const n=tracksRef.current.map(t=>({...t,clips:t.clips.filter(c=>!ids.has(c.id))}));
+    const nt={...tagTrackRef.current,clips:tagTrackRef.current.clips.filter(tg=>!ids.has(tg.clipId))};
+    setTagTrack(nt);setTracks(n);recalcAll(n,nt,audioTracksRef.current);compactV1(nt);if(ids.has(selectedClipIdRef.current))setSelectedClipId(null);
+    setNotice(`Removed ${ids.size} still picture${ids.size===1?"":"s"} — ⌘Z to undo.`);};
   const removeTinyPieces=()=>{if(!tinyPieces.length)return;snapHist();const ids=new Set(tinyPieces.map(c=>c.id));
     const n=tracksRef.current.map(t=>({...t,clips:t.clips.filter(c=>!ids.has(c.id))}));
     setTracks(n);recalcAll(n,tagTrackRef.current,audioTracksRef.current);compactV1();if(ids.has(selectedClipIdRef.current))setSelectedClipId(null);
@@ -4396,10 +4542,10 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
      frame, the line sits on its tick and a cut there starts on it. Without a measured rate: 1/30s. */
   const frameStep=n=>{
     const ph=playheadRef.current,end=contentEnd||tlDur,clamp=x=>Math.max(0,Math.min(end,x));
-    const c=findActiveClip(ph),f=fpsOf(c);
-    if(!c||!f||c.kind==="image"){setPlayhead(clamp(ph+n/30));return;}
-    const fo=freezeOffset(c,ph);const k=Math.floor((c.clipStart+(ph-c.trackStart-fo))*f+1e-4)+n;const ns=k/f+FRAME_IN;
-    if(ns<c.clipStart||ns>=c.clipEnd){setPlayhead(clamp(ph+n/f));return;}
+    const c=findActiveClip(ph),g=gridOf(c);
+    if(!c||!g){setPlayhead(clamp(ph+n/30));return;}
+    const fo=freezeOffset(c,ph);const k=fIdx(g,c.clipStart+(ph-c.trackStart-fo))+n;const ns=fTime(g,k)+FRAME_IN;
+    if(ns<c.clipStart||ns>=c.clipEnd){setPlayhead(clamp(ph+n/g.f));return;}
     setPlayhead(clamp(c.trackStart+fo+(ns-c.clipStart)));
   };
   voiceApiRef.current={frameStep,detachAudio,start:startVoice,stop:stopVoice,dictate,command:voiceCommand,togglePlay,undo,redo,delClip,splitScenes,freezeAndTag,sortBestFirst,
@@ -4871,10 +5017,17 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
           /* Determine which tag provides the spotlight data */
           const spotSrc=activeFreezeTag&&activeFreezeTag.hasSpotlight?activeFreezeTag:activeSpotTag;
           if(!spotSrc)return null;
-          const tProps=clipProps[spotSrc.id]||{spotScale:1.0};const ss=tProps.spotScale||spotSrc.spotScale||1.0;const sx=spotSrc.spotX||50;const sy=spotSrc.spotY||50;const rad=Math.round(80*ss);const diam=rad*2;
+          /* a spotlight that follows the player sits where he is on this frame */
+          const spotT=activeClip?activeClip.clipStart+(playhead-activeClip.trackStart-freezeOffset(activeClip,playhead)):0;
+          const follows=spotSrc===activeSpotTag&&activeClip&&spotSrc.path&&spotSrc.path.length>0;
+          const sp=follows?tagXY(spotSrc,activeClip,spotT):{x:spotSrc.spotX||50,y:spotSrc.spotY||50};
+          const tProps=clipProps[spotSrc.id]||{spotScale:1.0};const ss=tProps.spotScale||spotSrc.spotScale||1.0;const sx=sp.x;const sy=sp.y;const rad=Math.round(80*ss);const diam=rad*2;
           const handleSpotDrag=e=>{e.preventDefault();e.stopPropagation();const container=previewRef.current;if(!container)return;const rect=container.getBoundingClientRect();const tagId=spotSrc.id;
-            const onMove=ev=>{const nx=((ev.clientX-rect.left)/rect.width*100);const ny=((ev.clientY-rect.top)/rect.height*100);updateTagPos(tagId,nx,ny);};
-            const onUp=()=>{document.removeEventListener("mousemove",onMove);document.removeEventListener("mouseup",onUp);};
+            const at=follows?{clip:activeClip,srcT:spotT}:null;let last=null;
+            if(at){if(isPlaying)setIsPlaying(false);pushHist();}
+            const onMove=ev=>{const nx=((ev.clientX-rect.left)/rect.width*100);const ny=((ev.clientY-rect.top)/rect.height*100);last=[nx,ny];updateTagPos(tagId,nx,ny,at);};
+            const onUp=()=>{document.removeEventListener("mousemove",onMove);document.removeEventListener("mouseup",onUp);
+              if(at&&last){const[u,v]=toUV(at.clip,at.srcT,Math.max(5,Math.min(95,last[0])),Math.max(5,Math.min(95,last[1])));setTimeout(()=>followTag(tagId,{from:{t:at.srcT,u,v}}),60);}};
             document.addEventListener("mousemove",onMove);document.addEventListener("mouseup",onUp);};
           return(
         <div style={{position:"absolute",inset:0,pointerEvents:"none",zIndex:4}}>
@@ -4901,6 +5054,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
           <span style={{position:"absolute",left:12,top:12,color:"#00bcd4",fontSize:10,fontWeight:600,opacity:0.7}}>16:9</span>
           <span style={{position:"absolute",right:12,top:12,color:"#ffd700",fontSize:10,fontWeight:600,opacity:0.5}}>1920×1080</span>
         </div>}
+        {spotBusy&&<div style={{position:"absolute",left:"50%",top:10,transform:"translateX(-50%)",zIndex:6,background:"rgba(0,0,0,0.75)",border:`1px solid ${SPOT_COLOR}`,borderRadius:20,padding:"4px 14px",color:"#fff",fontSize:11,fontWeight:700,pointerEvents:"none",whiteSpace:"nowrap"}}>◎ Following the player…</div>}
         {spotlightMode&&<div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",background:"rgba(0,0,0,0.3)",cursor:"crosshair",pointerEvents:"none"}}>
           <div style={{background:SPOT_COLOR,padding:"8px 20px",borderRadius:8}}>
             <span style={{color:"#fff",fontSize:13,fontWeight:700}}>Click on {(players.find(p=>p.id===spotlightMode)||{}).name||"the player"} to tag</span>
@@ -4916,9 +5070,9 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     <div style={{display:"flex",alignItems:"center",gap:6,padding:"6px 12px",borderTop:`1px solid ${C.s0}`,background:C.mantle,flexWrap:"wrap",flexShrink:0,position:"relative",zIndex:8}}>
       <button onClick={()=>setPlayhead(0)} style={{...ib,color:C.sub}}><SkipBackIcon size={15}/></button>
       <button onClick={togglePlay} onMouseUp={e=>e.currentTarget.blur()} title={isPlaying?"Pause (Space)":"Play (Space)"} style={{...ib,color:C.text,background:C.s0,borderRadius:6,padding:"5px 9px"}}>{isPlaying?<PauseIcon size={15}/>:<PlayIcon size={15}/>}</button>
-      {(()=>{const ac=findActiveClip(playhead);const f=ac&&ac.kind!=="image"&&fpsMap[ac.videoId];
+      {(()=>{const ac=findActiveClip(playhead);const f=ac&&ac.kind!=="image"&&fpsMap[ac.videoId];const tb=ac&&ftabRef.current[ac.videoId];
         return<><span title="minutes : seconds : frame" style={{color:C.text,fontSize:12,fontFamily:"monospace",minWidth:85}}>{fmtTime(playhead,f||30)}</span>
-          {f&&<span title={"This clip's frame rate — , and . step one frame, cuts land on frames"} style={{color:C.overlay,fontSize:9,fontFamily:"monospace",border:`1px solid ${C.s1}`,borderRadius:4,padding:"0 4px"}}>{f} fps</span>}</>;})()}
+          {f&&<span title={tb?(tb.vfr?"This recording's frame rate is uneven (typical for screen recordings) — the real time of every frame was read from the file, so , and . step exactly one frame and cuts land exactly on frames":"Every frame's exact time was read from the file — , and . step one frame, cuts land exactly on frames"):"This clip's frame rate — , and . step one frame, cuts land on frames"} style={{color:tb?C.green:C.overlay,fontSize:9,fontFamily:"monospace",border:`1px solid ${tb?C.green+"66":C.s1}`,borderRadius:4,padding:"0 4px",whiteSpace:"nowrap"}}>{tb&&tb.vfr?"~":""}{f} fps{tb?" ✓":""}</span>}</>;})()}
       {isPlaying&&playRate!==1&&<span style={{background:SPOT_COLOR,color:"#fff",fontSize:10,fontWeight:800,padding:"2px 7px",borderRadius:10}}>{playRate<0?"◀ ":""}{Math.abs(playRate)}×</span>}
       <div style={{width:1,height:18,background:C.s0}}/>
       <button onClick={()=>setTool("select")} style={{...tb,background:tool==="select"?C.blue+"33":"transparent",color:tool==="select"?C.blue:C.sub,border:tool==="select"?`1px solid ${C.blue}55`:"1px solid transparent",fontSize:11}}><MousePointerIcon size={13}/> Select</button>
@@ -4943,7 +5097,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
           const own=tagOwnerAt(playhead);
           if(own){setSpotlightMode(own.id);setShowTagMenu(false);}
           else{setShowTagMenu(p=>!p);}
-        }} title="Spotlight a player without freezing — the video keeps playing" style={{...tb,background:showTagMenu||spotlightMode?SPOT_COLOR:SPOT_COLOR+"22",color:showTagMenu||spotlightMode?"#fff":SPOT_COLOR,border:`1px solid ${SPOT_COLOR}`,borderRadius:20,padding:"4px 12px",fontSize:11,fontWeight:700,letterSpacing:0.5}}>
+        }} title="Spotlight without a freeze: click the player and the circle follows him for 1.5s while the video keeps playing. On a freeze that is already in the athlete's video, the spotlight fits itself to that freeze." style={{...tb,background:showTagMenu||spotlightMode?SPOT_COLOR:SPOT_COLOR+"22",color:showTagMenu||spotlightMode?"#fff":SPOT_COLOR,border:`1px solid ${SPOT_COLOR}`,borderRadius:20,padding:"4px 12px",fontSize:11,fontWeight:700,letterSpacing:0.5}}>
           &#9673; Spotlight only
         </button>
         {showTagMenu&&<div style={{position:"absolute",bottom:"100%",left:0,marginBottom:4,background:C.mantle,border:`1px solid ${C.s0}`,borderRadius:8,padding:6,minWidth:160,zIndex:50,boxShadow:"0 -4px 20px rgba(0,0,0,0.4)"}}>
@@ -5062,6 +5216,21 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
             <span style={{color:SPOT_COLOR,fontSize:10}}>Spotlight Scale</span>
             <input type="range" min={30} max={300} step={5} value={Math.round((selProps.spotScale||1)*100)} onChange={e=>setClipProps(p=>({...p,[selClip.id]:{...selProps,spotScale:+e.target.value/100}}))} style={{width:80,accentColor:SPOT_COLOR}}/>
             <span style={{color:C.overlay,minWidth:28}}>{Math.round((selProps.spotScale||1)*100)}%</span>
+            {isOverlay(selClip)&&(()=>{const tg=selClip,fol=!!(tg.path&&tg.path.length),busy=spotBusy===tg.id;
+              const owner=tracks.flatMap(t=>t.clips).find(c=>c.id===tg.clipId),maxD=owner?Math.max(0.2,Math.min(TAG_MAX_DUR,owner.clipEnd-tg.sourceTime)):TAG_MAX_DUR;
+              const pill=on=>({background:on?SPOT_COLOR:"transparent",color:on?"#fff":C.sub,border:`1px solid ${on?SPOT_COLOR:C.s1}`,borderRadius:12,padding:"2px 10px",fontSize:10,fontWeight:700,cursor:busy?"wait":"pointer",whiteSpace:"nowrap"});
+              return<>
+                <div style={{width:1,height:16,background:C.s0,margin:"0 4px"}}/>
+                <span style={{color:SPOT_COLOR,fontSize:10}}>Shows for</span>
+                <input type="number" min={0.2} max={maxD} step={0.1} value={+ovDur(tg).toFixed(1)}
+                  onChange={e=>{const v=Math.max(0.2,Math.min(maxD,+e.target.value||0.2));patchTag(tg.id,c=>({...c,showDur:v}));}}
+                  onBlur={()=>{if(fol)followTag(tg.id);}}
+                  style={{width:48,background:C.s0,border:`1px solid ${C.s1}`,borderRadius:4,color:C.text,fontSize:10,padding:"2px 4px"}}/>
+                <span style={{color:C.overlay,fontSize:10}}>s</span>
+                <button disabled={busy} onClick={()=>{if(fol){pushHist();patchTag(tg.id,c=>{const q=owner&&spotPathAt(c,c.sourceTime),t=q&&spotRect(owner,c.sourceTime);return{...c,path:undefined,...(t?{spotX:(t.dx+q[0]*t.dw)/16*100,spotY:(t.dy+q[1]*t.dh)/9*100}:{})};});}else{pushHist();followTag(tg.id);}}}
+                  title={fol?"The circle moves with the player. Click to make it stay in one place instead.":"Make the circle move with the player while the video plays"} style={pill(fol)}>{busy?"Following…":fol?"◎ Following":"◎ Follow player"}</button>
+                {tg.held&&<span title="This spotlight sits on a freeze that is already in the athlete's video, and lasts exactly as long as that freeze" style={{color:"#93c5fd",fontSize:10,fontWeight:700,whiteSpace:"nowrap"}}>❄ on the video's own freeze</span>}
+              </>;})()}
           </>)}
           <div style={{marginLeft:"auto",display:"flex",alignItems:"center",gap:6}}>
             {clipFeedback[selClip.id]&&<span style={{fontSize:8,color:C.peach||"#fab387",fontWeight:700}}>HAS FEEDBACK</span>}
@@ -5161,7 +5330,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     let startPos=0;
     if(isTag){
       const resolved=resolvedTags.find(t=>t.id===clipId);
-      if(resolved){startPos=isLeft?resolved._tlStart:(resolved._tlStart+resolved.duration);}
+      if(resolved){startPos=isLeft?resolved._tlStart:(resolved._tlStart+(isOverlay(resolved)?ovDur(resolved):resolved.duration));}
     }else{
       const allTrks=isAudio?audioTracks:tracks;let clip=null;
       allTrks.forEach(t=>t.clips.forEach(c=>{if(c.id===clipId)clip=c;}));
@@ -5170,7 +5339,9 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     const onM=ev=>{const dx=ev.clientX-sx;const newPos=Math.max(0,startPos*zoom+dx)/zoom;updateClipEdge(trkId,clipId,isLeft,newPos,isAudio,isTag);};const onU=()=>{document.removeEventListener("mousemove",onM);document.removeEventListener("mouseup",onU);
       /* Resizing a tag changes how much room its clip needs, so V1 has to re-flow
          too — skipping this left the following clips overlapping the longer freeze. */
-      if(!isAudio)compactV1();};document.addEventListener("mousemove",onM);document.addEventListener("mouseup",onU);};
+      if(!isAudio)compactV1();
+      /* a followed spotlight made longer: follow the player through the added part */
+      if(isTag)setTimeout(()=>{const tg=tagTrackRef.current.clips.find(c=>c.id===clipId);if(tg&&isOverlay(tg)&&tg.path&&tg.path.length)followTag(clipId);},80);};document.addEventListener("mousemove",onM);document.addEventListener("mouseup",onU);};
   /* End of the V1 storyline, freeze time included — where the next clip appends. */
   const v1EndPos=useCallback(()=>{
     const mt=tracks[0];if(!mt||mt.clips.length===0)return 0;
@@ -5380,7 +5551,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
                 clips on screen, labelled "Nf" (frame within the second) or the second itself,
                 a band over the frame on screen, and a grey band following the mouse. */}
             {(()=>{const out=[];const v1=(tracks[0]&&tracks[0].clips)||[];const L=tlView.l/zoom,R=(tlView.l+tlView.w)/zoom;
-              for(const c of v1){const f=c.kind!=="image"&&fpsOf(c);if(!f||zoom/f<5)continue;
+              for(const c of v1){const g=gridOf(c),f=g&&exactFps(g.f);if(!f||zoom/f<5)continue;
                 const own=tagTrack.clips.filter(x=>x.clipId===c.id&&x.duration>0&&x.sourceTime>=c.clipStart&&x.sourceTime<c.clipEnd).sort((a,b)=>a.sourceTime-b.sourceTime);
                 const cs=c.trackStart,ce=cs+(c.clipEnd-c.clipStart)+own.reduce((a,x)=>a+x.duration,0);if(ce<L||cs>R)continue;
                 const px=zoom/f,every=[1,2,5,10,15,30].find(m=>m*px>=46)||30;
@@ -5388,8 +5559,9 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
                    of frames), so each stretch between freezes gets its own frame grid */
                 let acc=0,a=c.clipStart;
                 for(let si=0;si<=own.length;si++){const b=si<own.length?own[si].sourceTime:c.clipEnd;const base=cs+acc-c.clipStart;
-                  const k0=Math.max(Math.ceil(a*f-1e-6),Math.floor((L-base)*f)),k1=Math.min(Math.floor(b*f+1e-6),Math.ceil((R-base)*f));
-                  for(let k=k0;k<=k1;k++){const T=base+k/f;const sec=Math.floor(T+1e-6),fr=Math.round((T-sec)*f);
+                  let ka=fIdx(g,a);if(fTime(g,ka)<a-1e-6)ka++;
+                  const k0=Math.max(ka,fIdx(g,L-base)),k1=Math.min(fIdx(g,b),fIdx(g,R-base)+1);
+                  for(let k=k0;k<=k1;k++){const T=base+fTime(g,k);const sec=Math.floor(T+1e-6),fr=Math.round((T-sec)*f);
                     const major=fr===0||fr===Math.round(f);
                     out.push(<div key={c.id+"f"+si+"_"+k} style={{position:"absolute",left:T*zoom,bottom:0,width:1,height:major?12:k%every===0?8:4,background:major?C.sub:C.s2,pointerEvents:"none"}}/>);
                     if(k%every===0&&!major)out.push(<span key={c.id+"l"+si+"_"+k} style={{position:"absolute",left:T*zoom+3,bottom:9,color:C.overlay,fontSize:8,fontFamily:"monospace",pointerEvents:"none",whiteSpace:"nowrap"}}>{fr}f</span>);}
@@ -5442,6 +5614,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
                         {sceneWhy(clip).length>0&&w>40&&<span title={sceneWhy(clip).map(x=>(SCENE_WHY.find(o=>o.id===x)||{}).name).join(", ")} style={{fontSize:9,marginRight:3,flexShrink:0}}>{sceneWhy(clip).map(x=>(SCENE_WHY.find(o=>o.id===x)||{}).icon).join("")}</span>}
                         {tg.length>0&&w>(l?150:60)&&<span title={tip} style={{background:"#000000aa",color:"#fff",fontSize:8,fontWeight:800,padding:"1px 6px",borderRadius:8,marginRight:4,flexShrink:0,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:w*0.45}}>{tg.join(" · ").toUpperCase()}</span>}</>;})()}
                     {clip.audioDetached&&<span title="Sound detached to an audio track" style={{fontSize:9,marginRight:3,flexShrink:0}}>🔇</span>}
+                    {clip.still&&<span title="Still picture — a frozen frame from the athlete's video (or a title card). Delete it, or keep it and add a Spotlight on it." style={{background:"#000000aa",color:"#93c5fd",fontSize:8,fontWeight:800,padding:"1px 5px",borderRadius:8,marginRight:4,flexShrink:0,whiteSpace:"nowrap"}}>❄ still</span>}
                     {(clipProps[clip.id]||{}).enhance?<span title="Enhanced" style={{fontSize:9,marginRight:3,flexShrink:0}}>✨</span>
                       :lowRes(clip)>0&&w>60&&<span title={`Low quality source (${lowRes(clip)}p) — select it and try ✨ Enhance`} style={{background:"#000000aa",color:"#fbbf24",fontSize:8,fontWeight:800,padding:"1px 5px",borderRadius:8,marginRight:4,flexShrink:0,whiteSpace:"nowrap"}}>⚠ {lowRes(clip)}p</span>}
                     {clip.scene&&(clip.scene.notes||[]).length>0&&<span title={clip.scene.notes.map(n=>"“"+n.text+"”").join("\n")} style={{fontSize:9,marginRight:3,flexShrink:0}}>🗣</span>}
@@ -5492,8 +5665,8 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
           {/* ── SPOTLIGHT TRACK ── */}
           <div onClick={handleTlClick} style={{height:TAG_TRACK_H,position:"relative",borderBottom:`1px solid ${C.s0}22`,background:C.s0+"11",cursor:tool==="blade"?"crosshair":"default"}}>
             {resolvedTags.filter(t=>t.type!=="freeze").map(tag=>{
-              /* For zero-duration overlay tags, show a small marker on the timeline */
-              const dur=tag.duration>0?tag.duration:0.5; /* visual min width for markers */
+              /* Spotlight-only tags are as wide as the time they show for */
+              const dur=tag.duration>0?tag.duration:ovDur(tag);
               const w=Math.max(MIN_CLIP_W,dur*zoom);
               const isSel=tag.id===selectedClipId;const x=tag._tlStart*zoom;
               return(
@@ -5502,7 +5675,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
                   background:C.green,borderRadius:4,cursor:tool==="blade"?"crosshair":"grab",overflow:"hidden",
                   border:isSel?`2px solid ${C.text}`:`1px solid ${C.green}88`,boxShadow:isSel?`0 0 8px ${C.green}55`:"none",
                   display:"flex",alignItems:"center",justifyContent:"center",padding:"0 6px",userSelect:"none",zIndex:isSel?5:1}}>
-                <span style={{color:"#000",fontSize:9,fontWeight:700,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",textShadow:"0 0 2px rgba(255,255,255,0.3)"}}>{tag.playerName}</span>
+                <span title={isOverlay(tag)?(tag.path&&tag.path.length?"Follows the player while the video plays — drag an edge to change when it starts or ends":tag.held?"Sits on a freeze that is already in the video — drag an edge to change when it starts or ends":"Spotlight without a freeze — drag an edge to change when it starts or ends"):undefined} style={{color:"#000",fontSize:9,fontWeight:700,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",textShadow:"0 0 2px rgba(255,255,255,0.3)"}}>{spotBusy===tag.id?"… ":tag.path&&tag.path.length?"◎ ":tag.held?"❄ ":""}{tag.playerName}</span>
                 <div onMouseDown={e=>handleEdgeMouseDown(e,tagTrack.id,tag.id,true,false,true)} style={{position:"absolute",left:0,top:0,bottom:0,width:8,cursor:"col-resize",opacity:0}}/>
                 <div onMouseDown={e=>handleEdgeMouseDown(e,tagTrack.id,tag.id,false,false,true)} style={{position:"absolute",right:0,top:0,bottom:0,width:8,cursor:"col-resize",opacity:0}}/>
               </div>);})}
@@ -5578,6 +5751,12 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
       {tinyPieces.length>0&&<button onClick={removeTinyPieces} title={`${tinyPieces.length} piece${tinyPieces.length===1?" is":"s are"} shorter than ${TINY_PIECE}s — leftovers of cutting, often too small to grab. Removes them all (⌘Z undoes).`}
         style={{display:"flex",alignItems:"center",gap:5,background:"#f9731622",border:"1px solid #f97316",borderRadius:6,padding:"4px 10px",color:"#fdba74",cursor:"pointer",fontSize:10,fontWeight:700,marginLeft:6,whiteSpace:"nowrap"}}>
         Remove {tinyPieces.length} tiny piece{tinyPieces.length===1?"":"s"}</button>}
+      {offFrameCuts.length>0&&!sceneJob&&<button onClick={fixCuts} title={`${offFrameCuts.length} piece${offFrameCuts.length===1?" has":"s have"} a cut that is not exactly on a frame — it can show a stray frame of the scene before or after. This looks at the frames around every cut and moves each one onto the exact frame (⌘Z undoes).`}
+        style={{display:"flex",alignItems:"center",gap:5,background:"#f9731622",border:"1px solid #f97316",borderRadius:6,padding:"4px 10px",color:"#fdba74",cursor:"pointer",fontSize:10,fontWeight:700,marginLeft:6,whiteSpace:"nowrap"}}>
+        Fix off-frame cuts</button>}
+      {stillPieces.length>0&&<button onClick={removeStillPieces} title={`${stillPieces.length} piece${stillPieces.length===1?" is a":"s are"} still picture${stillPieces.length===1?"":"s"} (marked ❄ on the timeline): a frozen frame the athlete's video shows before a play, or a title card. Removes them all (⌘Z undoes). Keep them if you want to put a Spotlight on them instead.`}
+        style={{display:"flex",alignItems:"center",gap:5,background:"#3b82f622",border:"1px solid #3b82f6",borderRadius:6,padding:"4px 10px",color:"#93c5fd",cursor:"pointer",fontSize:10,fontWeight:700,marginLeft:6,whiteSpace:"nowrap"}}>
+        Remove {stillPieces.length} still picture{stillPieces.length===1?"":"s"}</button>}
       <span title={projectSavedAt?"Your timeline is saved in this browser and restores automatically":"Nothing to save yet"}
         style={{display:"flex",alignItems:"center",gap:5,marginLeft:8,color:projectSavedAt?C.green:C.s2,fontSize:10,fontWeight:600,whiteSpace:"nowrap"}}>
         <span style={{width:6,height:6,borderRadius:"50%",background:projectSavedAt?C.green:C.s2,flexShrink:0}}/>
@@ -5615,12 +5794,12 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     {sceneJob&&<div style={{position:"fixed",right:16,bottom:exporting?190:16,width:310,zIndex:1000,background:C.mantle,border:`1px solid ${SPOT_COLOR}66`,borderRadius:12,padding:"12px 14px",boxShadow:"0 12px 40px rgba(0,0,0,0.55)"}}>
       <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:8}}>
         <ScissorsIcon size={13} color={SPOT_COLOR}/>
-        <span style={{color:"#fff",fontSize:12,fontWeight:800}}>Finding scenes</span>
+        <span style={{color:"#fff",fontSize:12,fontWeight:800}}>{sceneJob.title||"Finding scenes"}</span>
         <span style={{marginLeft:"auto",color:C.sub,fontSize:11,fontWeight:700}}>{Math.round(sceneJob.progress*100)}%</span>
       </div>
       <div style={{background:C.s0,borderRadius:6,height:6,overflow:"hidden"}}><div style={{height:"100%",width:`${Math.round(sceneJob.progress*100)}%`,background:SPOT_COLOR,transition:"width .3s"}}/></div>
       <div style={{color:C.overlay,fontSize:10,marginTop:8,lineHeight:1.5,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{sceneJob.name}</div>
-      <div style={{color:sceneJob.paused?C.peach||"#fab387":C.overlay,fontSize:10,lineHeight:1.5}}>{sceneJob.paused?"Paused while this tab is in the background — it carries on when you come back.":"Takes about a quarter of the clip's length. Keep this tab open."}</div>
+      <div style={{color:sceneJob.paused?C.peach||"#fab387":C.overlay,fontSize:10,lineHeight:1.5}}>{sceneJob.paused?"Paused while this tab is in the background — it carries on when you come back.":sceneJob.note||"Takes about a quarter of the clip's length. Keep this tab open."}</div>
       <button onClick={()=>{sceneCancelRef.current=true;}} style={{marginTop:8,background:"transparent",border:`1px solid ${C.s1}`,borderRadius:6,padding:"4px 12px",color:C.sub,cursor:"pointer",fontSize:10,fontWeight:700}}>Cancel</button>
     </div>}
     {finderDrag&&<div style={{position:"fixed",inset:0,zIndex:1300,pointerEvents:"none",border:`3px dashed ${C.blue}`,background:"rgba(8,8,16,0.55)",display:"flex",alignItems:"center",justifyContent:"center"}}>
@@ -5739,7 +5918,7 @@ const BRAND_MUSIC=[
      neighbours.
    Tuned on a full AUSA reel (319s, 33 hard cuts incl. 6 same-field ones, 14
    spotlight/overlay effects): 33/33 found, 0 false. Dissolves are not detected. */
-const SCENE={w:64,h:36,cw:640,ch:360,rate:4,candidate:0.18,cut:0.22,spike:8,step:0.04,minScene:0.4,gap:0.25,
+const SCENE={w:64,h:36,cw:640,ch:360,rate:4,candidate:0.18,cut:0.22,spike:8,step:0.04,minScene:0.4,gap:0.25,hold:0.1,
   local:{bw:16,bh:12,tex:4,candidate:0.2,rise:5,cut:0.2,spike:8}};
 /* g is a cw×ch (640×360) canvas. Shrinking video straight to a thumbnail with
    drawImage aliases, so ordinary camera motion scored like a cut. The frame is
@@ -5762,7 +5941,7 @@ const sceneThumb=(g,v,tmp)=>{
   for(let j=0;j<by;j++)for(let i=0;i<bx;i++){const kk=j*bx+i,o=kk*bs;let s=0;
     for(let r=0;r<bh;r++)for(let c=0;c<bw;c++){const v2=g2[(j*bh+r)*W2+i*bw+c];blk[o+r*bw+c]=v2;s+=v2;}
     s/=bs;let qq=0;for(let t=0;t<bs;t++){blk[o+t]-=s;qq+=blk[o+t]*blk[o+t];}bn[kk]=Math.sqrt(qq)+1e-6;}
-  return{y,norm:Math.sqrt(q2)+1e-6,blk,bn};};
+  return{y,norm:Math.sqrt(q2)+1e-6,blk,bn,g2};};
 /* A hidden tab stops decoding video altogether — even a seek hands back the old
    frame, so every comparison reads "no change". Frame reading waits until the tab
    is visible again. */
@@ -5774,10 +5953,18 @@ const sceneLocal=(a,b)=>{const{bw,bh,tex}=SCENE.local,bs=bw*bh,lim=tex*Math.sqrt
   for(let k=0;k<a.bn.length;k++){if(Math.min(a.bn[k],b.bn[k])<=lim)continue;const o=k*bs;let x=0;
     for(let t=0;t<bs;t++)x+=a.blk[o+t]*b.blk[o+t];vals.push(1-x/(a.bn[k]*b.bn[k]));}
   if(vals.length<6)return 0;vals.sort((p,q)=>p-q);return vals[vals.length>>1];};
-/* fps: the clip's frame rate if known — the verify step then compares exact
-   neighbouring frames and puts the cut on a frame boundary. Without it the rate is
-   estimated from the frames seen while playing. */
-async function detectSceneCuts(url,from,to,onProgress,cancelled,onHidden=()=>{},fps=0){
+/* The same picture: next to no pixel of the 128×72 grey differs. A held (frozen)
+   frame stays within this for as long as it lasts; live play — even a calm, far-away
+   shot — changes hundreds of pixels within a few frames. Measured on a real reel:
+   held frames ≤ 6 of 9216 pixels after a second, live play ≥ 500 after 5 frames. */
+const sceneSame=(a,b)=>{const x=a.g2,y=b.g2,lim=x.length*0.003;let n=0;
+  for(let i=0;i<x.length;i++){const d=x[i]-y[i];if(d>4||d<-4){if(++n>lim)return false;}}return true;};
+/* grid: the clip's frames (see FRAME TIMES) — the verify step then compares exact
+   neighbouring frames and puts the cut on the first frame of the new scene. Without
+   it the rate is estimated from the frames seen while playing.
+   Returns {cuts:[source times], still:[one flag per piece — true when the piece is a
+   single held picture]}. */
+async function detectSceneCuts(url,from,to,onProgress,cancelled,onHidden=()=>{},grid=null){
   const v=document.createElement("video");v.muted=true;v.playsInline=true;v.preload="auto";
   if(/^https?:\/\//i.test(url))v.crossOrigin="anonymous";
   /* attached (invisibly): a detached element may never present frames */
@@ -5797,11 +5984,15 @@ async function detectSceneCuts(url,from,to,onProgress,cancelled,onHidden=()=>{},
        from the last few steps (motion keeps that measure up for a while; a cut
        spikes it once) */
     const cands=[],gaps=[];let minDt=0;
+    /* stretches where the picture is held — every frame the same as the one the
+       stretch began on (fresh: start a new stretch, e.g. after frames went unseen) */
+    const holds=[];let run=null;
+    const mark=(t,f,fresh)=>{if(fresh||!run||!sceneSame(run.f,f)){if(run&&run.b-run.a>=0.3)holds.push([run.a,run.b]);run={f,a:t,b:t};}else run.b=t;};
     const flag=(p,f,hist)=>{const ch=sceneChange(p.f,f),lc=sceneLocal(p.f,f),L=SCENE.local;
       const med=hist.length?[...hist].sort((a,b)=>a-b)[hist.length>>1]:0;hist.push(lc);if(hist.length>6)hist.shift();
       return ch>=SCENE.candidate||(lc>=L.candidate&&lc>=L.rise*Math.max(med,0.004));};
     if(v.requestVideoFrameCallback){
-      await seek(from);let prev={t:from,f:thumb()};const hist=[];
+      await seek(from);let prev={t:from,f:thumb()};const hist=[];mark(from,prev.f,true);
       await new Promise(res=>{let over=false;const finish=()=>{if(over)return;over=true;v.pause();res();};
         const onFrame=(_n,meta)=>{if(over)return;if(cancelled())return finish();const t=meta.mediaTime;if(t>=to)return finish();
           const f=thumb();
@@ -5809,6 +6000,7 @@ async function detectSceneCuts(url,from,to,onProgress,cancelled,onHidden=()=>{},
           /* A hidden tab or a busy computer stops presenting frames while the video
              runs on — whole scenes went by unseen. Those stretches are re-checked
              by seeking below. */
+          mark(t,f,t-prev.t>SCENE.gap);
           if(t-prev.t>SCENE.gap)gaps.push([prev.t,t]);
           else if(flag(prev,f,hist))cands.push({t0:prev.t,t1:t});
           prev={t,f};
@@ -5826,38 +6018,66 @@ async function detectSceneCuts(url,from,to,onProgress,cancelled,onHidden=()=>{},
     const gapLen=gaps.reduce((a,[x,y])=>a+(y-x),0);let gapDone=0;
     for(const[a,b]of gaps){
       if(cancelled())break;
-      await seek(a);let prev={t:a,f:thumb()};const hist=[];
+      await seek(a);let prev={t:a,f:thumb()};const hist=[];mark(a,prev.f,true);
       for(let t=Math.min(b,a+SCENE.step*2);!cancelled();t=Math.min(b,t+SCENE.step*2)){
-        await seek(t);const f=thumb();if(flag(prev,f,hist))cands.push({t0:prev.t,t1:t});
+        await seek(t);const f=thumb();mark(t,f,false);if(flag(prev,f,hist))cands.push({t0:prev.t,t1:t});
         gapDone+=t-prev.t;prev={t,f};onProgress(0.6+0.1*gapDone/gapLen);
         if(t>=b)break;}
     }
     cands.sort((x,y)=>x.t0-y.t0);
     /* 2 — for each flag, find the exact frame and keep it only if it is a true
        one-frame jump against the steps around it */
-    const cuts=[];
+    const cuts=[];const dist=(X,M)=>sceneChange(X,M)+sceneLocal(X,M);
+    const G0=grid||(minDt?{f:exactFps(nearestFps(1/minDt))}:null);
+    /* Frames ka…kb in one go: jump to the first and let the video play across them
+       (every frame is presented at normal speed), instead of one jump per frame — a
+       jump has to decode from the last keyframe, which on streamed or screen-recorded
+       video costs a third of a second each. Frames it misses are fetched one by one. */
+    const capture=(G,ka,kb,seen)=>new Promise(res=>{let done=false;
+      const fin=()=>{if(done)return;done=true;clearTimeout(tm);try{v.pause();}catch(e){}res();};
+      const tm=setTimeout(fin,(kb-ka+2)*(G.d||1/G.f)*3000+2500);
+      const cb=(_n,meta)=>{if(done)return;const k=fIdx(G,meta.mediaTime);
+        if(k>=ka&&k<=kb&&!seen.has(k)&&!document.hidden)seen.set(k,thumb());
+        if(k>=kb)return fin();v.requestVideoFrameCallback(cb);};
+      v.requestVideoFrameCallback(cb);v.playbackRate=1;v.play().catch(fin);});
     for(let k=0;k<cands.length&&!cancelled();k++){
       const c=cands[k];onProgress(0.7+0.3*k/Math.max(1,cands.length));
-      await seek(c.t0);const A=thumb();await seek(c.t1);const B=thumb();
-      let lo=c.t0,hi=c.t1;const dist=(X,M)=>sceneChange(X,M)+sceneLocal(X,M);
-      while(hi-lo>0.003){const mid=(lo+hi)/2;await seek(mid);const M=thumb();if(dist(A,M)<dist(B,M))lo=mid;else hi=mid;}
-      /* exact frames: F is the first frame of the new scene; compare it with F-1,
-         and the 4 frame-to-frame steps on either side */
-      const fr=fps||(minDt?(()=>{const r=1/minDt,std=STD_FPS.find(f=>Math.abs(f-r)/f<0.02);return std?exactFps(std):r;})():0);
-      const at=k=>fr?(k+0.5)/fr:k;/* frame centre */
-      let F,before,after,cutT;
-      if(fr){F=Math.floor(hi*fr+1e-4);await seek(at(F-1));before=thumb();await seek(at(F));after=thumb();cutT=F/fr;}
-      else{await seek(lo);before=thumb();await seek(hi);after=thumb();cutT=hi;}
+      const G=G0;
+      let before,after,cutT,held=false;const st=[],stL=[];const step=(x,y)=>{st.push(sceneChange(x,y));stL.push(sceneLocal(x,y));};
+      if(G){
+        const seen=new Map(),inR=j=>fTime(G,j)>=from-1e-6&&fTime(G,j+1)<=to+1e-6;
+        /* the cut is between the two frames the flag came from: k0 (old picture) and k1 (new) */
+        const k0=fIdx(G,c.t0),k1=Math.max(k0+1,fIdx(G,c.t1));
+        if(v.requestVideoFrameCallback&&k1-k0<=24){let ka=k0-5;while(!inR(ka)&&ka<k0)ka++;
+          await seek((fTime(G,ka)+fTime(G,ka+1))/2);if(!seen.has(ka))seen.set(ka,thumb());
+          await capture(G,ka,k1+5,seen);}
+        const fr=async j=>{if(!seen.has(j)){await seek((fTime(G,j)+fTime(G,j+1))/2);seen.set(j,thumb());}return seen.get(j);};
+        /* the first frame in that stretch that differs clearly from the frame before
+           it (the first, because an animated end card changes on every frame) */
+        const ds=[];for(let j=k0;j<=k1+1;j++){if(!inR(j-1)||!inR(j))continue;ds.push([j,dist(await fr(j-1),await fr(j))]);}
+        if(!ds.length)continue;
+        const top=Math.max(...ds.map(x=>x[1])),F=ds.find(x=>x[1]>=top*0.5)[0];
+        before=await fr(F-1);after=await fr(F);cutT=fTime(G,F);
+        let pf=null;for(const j of[F-5,F-4,F-3,F-2]){if(!inR(j))continue;const f=await fr(j);if(pf)step(pf,f);pf=f;}
+        if(pf)step(pf,before);
+        pf=after;for(const j of[F+1,F+2,F+3,F+4]){if(!inR(j))break;const f=await fr(j);step(pf,f);pf=f;}
+        /* a held frame on one side and nearly the same picture on the other: a freeze
+           starting or ending inside the shot (the athlete's own freeze, an arrow
+           popping up on it) — not a new scene */
+        held=(seen.has(F-5)&&sceneSame(seen.get(F-5),before))||(seen.has(F+4)&&sceneSame(after,seen.get(F+4)));
+      }else{
+        await seek(c.t0);const A=thumb();await seek(c.t1);const B=thumb();
+        let lo=c.t0,hi=c.t1;
+        while(hi-lo>0.003){const mid=(lo+hi)/2;await seek(mid);const M=thumb();if(dist(A,M)<dist(B,M))lo=mid;else hi=mid;}
+        await seek(lo);before=thumb();await seek(hi);after=thumb();cutT=hi;
+        const sample=async t=>{await seek(t);return thumb();};
+        let pf=null;for(const t of[4,3,2,1].map(i=>hi-i*SCENE.step).filter(tt=>tt>=from)){const f=await sample(t);if(pf)step(pf,f);pf=f;}
+        if(pf)step(pf,before);
+        pf=after;for(const t of[1,2,3].map(i=>hi+i*SCENE.step).filter(tt=>tt<=to)){const f=await sample(t);step(pf,f);pf=f;}
+      }
       const jump=sceneChange(before,after),jumpL=sceneLocal(before,after),L=SCENE.local;
       if(jump<SCENE.cut&&jumpL<L.cut)continue;
-      const st=[],stL=[];const step=(x,y)=>{st.push(sceneChange(x,y));stL.push(sceneLocal(x,y));};
-      const sample=async k=>{await seek(fr?at(k):k);return thumb();};
-      /* times (or frame numbers) of the neighbours */
-      const pre=fr?[F-5,F-4,F-3,F-2]:[4,3,2,1].map(i=>hi-i*SCENE.step).filter(tt=>tt>=from);
-      const post=fr?[F+1,F+2,F+3,F+4]:[1,2,3].map(i=>hi+i*SCENE.step).filter(tt=>tt<=to);
-      let pf=null;for(const k of pre){if(fr&&at(k)<from)continue;const f=await sample(k);if(pf)step(pf,f);pf=f;}
-      if(pf)step(pf,before);
-      pf=after;for(const k of post){if(fr&&at(k)>to)break;const f=await sample(k);step(pf,f);pf=f;}
+      if(held&&jump<SCENE.hold)continue;
       const med=a=>{if(!a.length)return 0;const x=[...a].sort((p,q)=>p-q);return x[x.length>>1];};
       /* how far over its threshold each measure is (≥ 1 passes) */
       const sW=Math.min(jump/SCENE.cut,jump/(SCENE.spike*Math.max(med(st),0.004)));
@@ -5871,9 +6091,179 @@ async function detectSceneCuts(url,from,to,onProgress,cancelled,onHidden=()=>{},
       if(last&&cutT-last.t<SCENE.minScene){if(score>last.score)cuts[cuts.length-1]={t:cutT,score};continue;}
       cuts.push({t:cutT,score});
     }
+    /* a piece that is one held picture from start to end (a title card, the
+       athlete's "this is me" still before a play): a held stretch seen in the first
+       pass covers it (frames arrive ~0.13 s apart there, hence the slack) */
+    if(run&&run.b-run.a>=0.3)holds.push([run.a,run.b]);
+    const ts=cuts.map(c=>c.t),bounds=[from,...ts,to];
+    const still=bounds.slice(0,-1).map((a,i)=>holds.some(h=>h[0]<=a+0.25&&h[1]>=bounds[i+1]-0.25));
     onProgress(1);
-    return cuts.map(c=>c.t);
+    return{cuts:ts,still};
   }finally{try{v.pause();v.removeAttribute("src");v.load();v.remove();}catch(e){}}
+}
+/* A hidden video for reading single frames: {seek(t), thumb(), close()}. Only frames
+   read while the tab is visible count (a hidden tab hands back the old frame). */
+async function frameReader(url){
+  const v=document.createElement("video");v.muted=true;v.playsInline=true;v.preload="auto";
+  if(/^https?:\/\//i.test(url))v.crossOrigin="anonymous";
+  v.style.cssText="position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;";
+  document.body.appendChild(v);
+  const close=()=>{try{v.pause();v.removeAttribute("src");v.load();v.remove();}catch(e){}};
+  try{
+    v.src=url;
+    await new Promise((res,rej)=>{v.addEventListener("loadeddata",res,{once:true});v.addEventListener("error",()=>rej(new Error("the video could not be loaded")),{once:true});setTimeout(()=>rej(new Error("the video took too long to load")),20000);});
+  }catch(e){close();throw e;}
+  const cv=document.createElement("canvas");cv.width=SCENE.cw;cv.height=SCENE.ch;const g=cv.getContext("2d",{willReadFrequently:true});
+  const tmp=[document.createElement("canvas"),document.createElement("canvas")];
+  const seek1=t=>new Promise(res=>{const fin=()=>{v.removeEventListener("seeked",fin);clearTimeout(tm);res();};const tm=setTimeout(fin,4000);v.addEventListener("seeked",fin);v.currentTime=Math.max(0,t);});
+  return{v,dur:v.duration||0,close,thumb:()=>sceneThumb(g,v,tmp),
+    seek:async t=>{for(;;){await whenVisible();await seek1(t);if(!document.hidden)return;}}};
+}
+/* Cut points that may sit a fraction of a frame — or a frame — off (cuts made before
+   the app read real frame times): looks at the frames around each one and returns
+   where it belongs — on the scene change when there is one within two frames,
+   otherwise on the nearest frame start. */
+async function refineCuts(url,grid,times,onProgress=()=>{},cancelled=()=>false){
+  const R=await frameReader(url),out=[];
+  try{
+    const end=R.dur||Infinity,L=SCENE.local;
+    for(let i=0;i<times.length;i++){
+      if(cancelled())return null;
+      const b=times[i],k=fIdx(grid,b),fr={};
+      for(let j=k-2;j<=k+2;j++){const a=fTime(grid,j),z=fTime(grid,j+1);if(a<-1e-6||z>end+1e-6)continue;await R.seek((a+z)/2);fr[j]=R.thumb();}
+      const steps=[];for(let j=k-1;j<=k+2;j++)if(fr[j-1]&&fr[j]){const w=sceneChange(fr[j-1],fr[j]),l=sceneLocal(fr[j-1],fr[j]);steps.push({j,w,l,d:w+l});}
+      let t=fSnap(grid,b,"round"),onCut=false;
+      if(steps.length>1){const top=steps.reduce((m,x)=>x.d>m.d?x:m),rest=steps.filter(x=>x!==top).map(x=>x.d).sort((p,q)=>p-q),med=rest[rest.length>>1];
+        if((top.w>=SCENE.cut||top.l>=L.cut)&&top.d>=4*Math.max(med,0.008)){t=fTime(grid,top.j);onCut=true;}}
+      out.push({t,onCut});onProgress((i+1)/times.length);
+    }
+    return out;
+  }finally{R.close();}
+}
+/* ═══ SPOTLIGHT THAT FOLLOWS THE PLAYER ═══
+   "Spotlight only" keeps the video playing, so the circle has to move with the
+   player. trackPlayer follows him from the click: a small colour patch around him is
+   searched for in each next frame, weighting the pixels that stand out from the
+   pitch (shirt, skin) and ignoring the grass around him; the patch adapts slowly as
+   he turns. Positions are kept in the video's own picture (0–1), so they stay right
+   when the clip is zoomed or panned. The click snaps onto the player; when nothing
+   stands out from the pitch under the patch any more (he ran out of the picture, the
+   camera panned away) the path ends there. A small, low-contrast player in a crowd
+   can slip after a couple of seconds — dragging the circle on any frame re-follows
+   from there. */
+const TRK={w:960,hw:14,hh:20,search:16,alpha:0.06,good:26,fg:75,lost:4};
+/* Where the video picture sits in a frame of outW×outH: object-fit contain, then the
+   clip's zoom and pan — the same maths as the preview's CSS and the export. */
+const videoRect=(srcW,srcH,outW,outH,scale,panX,panY)=>{const s=scale||1,va=srcW/srcH,ca=outW/outH;let dw,dh;
+  if(va>ca){dw=outW;dh=outW/va;}else{dh=outH;dw=outH*va;}dw*=s;dh*=s;
+  return{dx:(outW-dw)/2+((panX||0)/100)*(Math.max(0,dw-outW)/2),dy:(outH-dh)/2+((panY||0)/100)*(Math.max(0,dh-outH)/2),dw,dh};};
+/* a followed spotlight's place (u,v in the video picture) at a source time; its path
+   is [[seconds after the tag starts, u, v], …] */
+const spotPathAt=(tg,srcT)=>{const p=tg.path;if(!p||!p.length)return null;const d=srcT-tg.sourceTime;
+  if(d<=p[0][0])return[p[0][1],p[0][2]];const n=p.length;if(d>=p[n-1][0])return[p[n-1][1],p[n-1][2]];
+  let lo=0,hi=n-1;while(hi-lo>1){const m=(lo+hi)>>1;if(p[m][0]<=d)lo=m;else hi=m;}
+  const a=p[lo],b=p[hi],f=(d-a[0])/Math.max(1e-6,b[0]-a[0]);return[a[1]+(b[1]-a[1])*f,a[2]+(b[2]-a[2])*f];};
+function makeTracker(W,H,img,cx,cy){
+  const{hw,hh}=TRK,tw=2*hw+1,th=2*hh+1,n=tw*th;
+  const px3=(im,x,y)=>{const o=(Math.max(0,Math.min(H-1,y))*W+Math.max(0,Math.min(W-1,x)))*4;return[im[o],im[o+1],im[o+2]];};
+  /* the colour around a patch (its border ring) is the pitch; black bars beside the
+     picture don't count as pitch or as player */
+  const ring=(im,x,y,rw,rh)=>{let r=0,g=0,b=0,c=0;for(let j=-rh;j<=rh;j++)for(let i=-rw;i<=rw;i++){if(Math.abs(j)<rh-1&&Math.abs(i)<rw-1)continue;const p=px3(im,x+i,y+j);if(p[0]+p[1]+p[2]<40)continue;r+=p[0];g+=p[1];b+=p[2];c++;}return c?[r/c,g/c,b/c]:[0,0,0];};
+  const stands=(p,bg)=>p[0]+p[1]+p[2]<40?0:Math.abs(p[0]-bg[0])+Math.abs(p[1]-bg[1])+Math.abs(p[2]-bg[2]);
+  /* how much of the patch is something standing out from the pitch (0–1): 0.13–0.7
+     on a player, a few % on empty grass */
+  const fgAt=(im,x,y)=>{const bg=ring(im,x,y,hw+4,hh+4);let c=0;for(let j=-hh;j<=hh;j++)for(let i=-hw;i<=hw;i++)if(stands(px3(im,x+i,y+j),bg)>TRK.fg)c++;return c/n;};
+  /* a click is rarely dead centre: move onto the middle of what stands out around it */
+  {const bg=ring(img,cx,cy,hw+10,hh+10);let sx=0,sy=0,sw=0;
+    for(let j=-hh-6;j<=hh+6;j++)for(let i=-hw-8;i<=hw+8;i++){if(stands(px3(img,cx+i,cy+j),bg)<=TRK.fg)continue;const w=Math.exp(-(i*i/(hw*hw)+j*j/(hh*hh))*0.9);sx+=i*w;sy+=j*w;sw+=w;}
+    if(sw>3){cx=Math.round(cx+Math.max(-12,Math.min(12,sx/sw)));cy=Math.round(cy+Math.max(-12,Math.min(12,sy/sw)));}}
+  const grab=(im,x,y)=>{const t=new Float32Array(n*3);for(let j=0;j<th;j++)for(let i=0;i<tw;i++){const p=px3(im,x-hw+i,y-hh+j),q=(j*tw+i)*3;t[q]=p[0];t[q+1]=p[1];t[q+2]=p[2];}return t;};
+  /* weights: how far a pixel is from the colour around the patch's edge (the pitch),
+     times a bump in the middle */
+  const weights=t=>{let r=0,g=0,b=0,c=0;for(let j=0;j<th;j++)for(let i=0;i<tw;i++){if(j>1&&j<th-2&&i>1&&i<tw-2)continue;const q=(j*tw+i)*3;r+=t[q];g+=t[q+1];b+=t[q+2];c++;}r/=c;g/=c;b/=c;
+    const w=new Float32Array(n);let sum=0;for(let j=0;j<th;j++)for(let i=0;i<tw;i++){const q=(j*tw+i)*3,d=Math.abs(t[q]-r)+Math.abs(t[q+1]-g)+Math.abs(t[q+2]-b);
+      const gx=(i-hw)/hw,gy=(j-hh)/hh,bump=Math.exp(-(gx*gx+gy*gy)*1.2);w[j*tw+i]=Math.min(1,d/90)*bump+0.04*bump;sum+=w[j*tw+i];}
+    for(let k=0;k<n;k++)w[k]/=sum;return w;};
+  let tpl=grab(img,cx,cy),wt=weights(tpl),x=cx,y=cy,vx=0,vy=0,miss=0;const fg0=fgAt(img,cx,cy);
+  const cost=(im,px,py)=>{let c=0;for(let j=0;j<th;j++){const yy=py-hh+j;if(yy<0||yy>=H){c+=40*tw/n;continue;}for(let i=0;i<tw;i++){const xx=px-hw+i,k=j*tw+i;if(xx<0||xx>=W){c+=wt[k]*60;continue;}const o=(yy*W+xx)*4,q=k*3;
+      c+=wt[k]*(Math.abs(im[o]-tpl[q])+Math.abs(im[o+1]-tpl[q+1])+Math.abs(im[o+2]-tpl[q+2]));}}return c;};
+  return{x0:cx,y0:cy,step(im,R){const px=Math.round(x+vx),py=Math.round(y+vy);let best=1e9,bx=px,by=py;
+    for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++){const c=cost(im,px+dx,py+dy)+0.012*(dx*dx+dy*dy)/R;if(c<best){best=c;bx=px+dx;by=py+dy;}}
+    vx=0.6*vx+0.4*(bx-x);vy=0.6*vy+0.4*(by-y);x=bx;y=by;
+    /* nothing stands out from the pitch under the patch any more: he is gone (out of
+       the picture, or lost) — lost: for TRK.lost frames in a row */
+    miss=fgAt(im,x,y)<Math.max(0.03,fg0*0.45)?miss+1:0;
+    /* adapt to slow changes in how he looks (turning, stride), not to sudden ones
+       (another player crossing in front) */
+    if(best<TRK.good&&!miss){const nw=grab(im,x,y);for(let k=0;k<tpl.length;k++)tpl[k]+=TRK.alpha*(nw[k]-tpl[k]);wt=weights(tpl);}
+    return{x,y,lost:miss>=TRK.lost};}};
+}
+/* Follows the player at (u0,v0) from source time t0 to t1 (t1 < t0 follows backwards).
+   Returns {pts: [[source time, u, v], …] in the order followed, left: true when he
+   reached the edge of the picture (the camera panned away from him) — the path
+   stops there}. */
+async function trackPlayer(url,grid,t0,t1,u0,v0,onProgress=()=>{},cancelled=()=>false){
+  const R=await frameReader(url);
+  try{
+    const v=R.v,W=TRK.w,H=Math.max(2,Math.round(W*(v.videoHeight||9)/(v.videoWidth||16)));
+    const cv=document.createElement("canvas");cv.width=W;cv.height=H;const g=cv.getContext("2d",{willReadFrequently:true});
+    const grab=()=>{g.drawImage(v,0,0,W,H);return g.getImageData(0,0,W,H).data;};
+    const G=grid||{f:30},dir=t1>=t0?1:-1,times=[];let k=fIdx(G,t0),last=null;
+    for(;times.length<900;k+=dir){const a=fTime(G,k),z=fTime(G,k+1);
+      if(a<-1e-6||(R.dur&&z>R.dur+0.02))break;
+      if(times.length&&(dir>0?a>=t1-1e-6:z<=t1+1e-6))break;
+      /* 50/60 fps footage: every other frame is plenty */
+      if(last==null||Math.abs(a-last)>=1/40){times.push([a,(a+z)/2]);last=a;}}
+    if(!times.length)return{pts:[],left:false};
+    /* at the edge of the picture: he is leaving it */
+    let left=false;const gone=q=>q.x<TRK.hw||q.x>W-1-TRK.hw||q.y<6||q.y>H-7;
+    await R.seek(times[0][1]);
+    const tr=makeTracker(W,H,grab(),Math.round(u0*W),Math.round(v0*H)),out=[[times[0][0],u0,v0]];out[0][1]=tr.x0/W;out[0][2]=tr.y0/H;
+    /* lost: the last few points were already off him */
+    const drop=()=>{left=true;out.splice(Math.max(1,out.length-(TRK.lost-1)));};
+    const reach=gap=>Math.min(40,Math.max(8,Math.round(TRK.search*gap*30)));
+    /* forwards: let the video play and follow him on every frame it presents (as long
+       as it takes to watch); frames it didn't get to are read one by one after */
+    let i=1;
+    if(dir>0&&v.requestVideoFrameCallback&&times.length>2&&!document.hidden){
+      const tEnd=times[times.length-1][0];let lastT=times[0][0];
+      await new Promise(res=>{let done=false;const fin=()=>{if(done)return;done=true;clearTimeout(tm);try{v.pause();}catch(e){}res();};
+        const tm=setTimeout(fin,(tEnd-times[0][0])*3000+2500);
+        const cb=(_n,m)=>{if(done)return;const t=fTime(G,fIdx(G,m.mediaTime));
+          if(t>lastT+1e-6&&t<=tEnd+1e-6&&!document.hidden){const q=tr.step(grab(),reach(t-lastT));if(gone(q)){left=true;return fin();}if(q.lost){drop();return fin();}
+            out.push([t,q.x/W,q.y/H]);lastT=t;onProgress((t-times[0][0])/(tEnd-times[0][0]+1e-6));}
+          if(t>=tEnd-1e-6||cancelled())return fin();v.requestVideoFrameCallback(cb);};
+        v.requestVideoFrameCallback(cb);v.playbackRate=1;v.play().catch(fin);});
+      while(i<times.length&&times[i][0]<=lastT+1e-6)i++;
+    }
+    for(;i<times.length&&!cancelled()&&!left;i++){await R.seek(times[i][1]);
+      const q=tr.step(grab(),reach(Math.abs(times[i][0]-times[i-1][0])));if(gone(q)){left=true;break;}if(q.lost){drop();break;}
+      out.push([times[i][0],q.x/W,q.y/H]);onProgress(i/times.length);}
+    /* he left the picture: the last points, hugging its edge, were already only part of him */
+    if(left)while(out.length>2){const q=out[out.length-1];if(q[1]<0.05||q[1]>0.95||q[2]<0.04||q[2]>0.96)out.pop();else break;}
+    return{pts:out,left};
+  }finally{R.close();}
+}
+/* Is the picture at source time t a held (frozen) frame of the video itself — the
+   athlete's own freeze? Returns [a,b): the source times it is held for, within
+   [lo,hi] — or null. Gallops outwards until the picture changes, then closes in. */
+async function holdAt(url,grid,t,lo,hi){
+  const R=await frameReader(url);
+  try{
+    const G=grid||{f:30},k=fIdx(G,t),far=Math.round(8*G.f);
+    let kLo=fIdx(G,lo);if(fTime(G,kLo)<lo-1e-4)kLo++;const kHi=fIdx(G,hi-1e-3);
+    const seen=new Map(),fr=async j=>{if(!seen.has(j)){await R.seek((fTime(G,j)+fTime(G,j+1))/2);seen.set(j,R.thumb());}return seen.get(j);};
+    const base=await fr(k),same=async j=>sceneSame(base,await fr(j));
+    const extend=async dir=>{let ok=k,bad=null,st=3;const lim=dir>0?Math.min(kHi,k+far):Math.max(kLo,k-far);
+      while(ok!==lim){let j=ok+dir*st;if(dir>0?j>lim:j<lim)j=lim;if(await same(j)){ok=j;st*=2;}else{bad=j;break;}}
+      if(bad!=null)while(Math.abs(bad-ok)>1){const m=(ok+bad)>>1;if(await same(m))ok=m;else bad=m;}
+      return ok;};
+    /* moving footage: three frames either way already look different */
+    if(k-3>=kLo&&k+3<=kHi&&!(await same(k-3))&&!(await same(k+3)))return null;
+    const a=await extend(-1),b=await extend(1);
+    if(b-a+1<Math.max(4,Math.round(0.2*G.f)))return null;
+    return[fTime(G,a),fTime(G,b+1)];
+  }finally{R.close();}
 }
 /* Small JPEG stills (160×90) at the given source times — the picture each scene is
    remembered by in the scene library. A null entry means that frame couldn't be
@@ -5897,33 +6287,133 @@ async function sceneStills(url,times){
   }catch(e){}finally{try{v.pause();v.removeAttribute("src");v.load();v.remove();}catch(e){}}
   return out;
 }
-/* A video's real frame rate, read from the timestamps of the frames the browser
-   presents. Null when it can't tell (no frame callbacks, or a hidden tab). */
+/* ═══ FRAME TIMES ═══
+   Where every frame of a video really starts. Cuts, trims, frame steps and Split
+   scenes all land on these, so a cut never leaves a stray frame of the neighbouring
+   scene behind.
+   Read from the file's own index (MP4/MOV: stts = how long each frame lasts, ctts =
+   display order, elst = where the picture starts), which is exact for any video —
+   including phone and screen recordings whose frame rate is uneven (a QuickTime
+   screen recording mixes 1/60, 1/30 and 1/24 s frames). The browser's own frame
+   clock is then checked against it (frameProbe); if they disagree the table is
+   dropped and an even grid at the measured rate is used instead. */
 const STD_FPS=[23.976,24,25,29.97,30,48,50,59.94,60];
 /* 23.976 is really 24000/1001 (likewise 29.97, 59.94) — computing with the rounded
    number drifts off the frame grid over a long video */
 const exactFps=f=>{for(const b of[24,30,60])if(Math.abs(f-b*1000/1001)<0.002)return b*1000/1001;return f;};
-async function measureFps(url){
+/* The standard rate nearest to a measured one. 30 and 29.97 differ by 0.1% — taking
+   the first one "close enough" called every 30 fps video 29.97, and its cuts then
+   drifted a whole frame off every 33 seconds. */
+const nearestFps=raw=>{let best=null;for(const f of STD_FPS){const e=Math.abs(exactFps(f)-raw)/raw;if(e<0.004&&(!best||e<best.e))best={f,e};}return best?best.f:Math.round(raw*100)/100;};
+/* read(a,b) → bytes [a,b) of the file; short or empty past the end */
+async function mp4FrameTimes(read){
+  const str=(u,o)=>String.fromCharCode(u[o],u[o+1],u[o+2],u[o+3]);
+  let off=0,moov=null;
+  for(let guard=0;guard<200;guard++){
+    const h=await read(off,off+16);if(!h||h.length<8)break;
+    const dv=new DataView(h.buffer,h.byteOffset,h.byteLength);
+    let sz=dv.getUint32(0),hd=8;const type=str(h,4);
+    if(sz===1){if(h.length<16)break;sz=dv.getUint32(8)*4294967296+dv.getUint32(12);hd=16;}
+    if(type==="moov"){if(sz===0||sz>96e6)return null;moov=await read(off+hd,off+sz);break;}
+    if(sz<hd)break;off+=sz;}
+  if(!moov||moov.length<16)return null;
+  const dv=new DataView(moov.buffer,moov.byteOffset,moov.byteLength);
+  const kids=(s,e)=>{const out=[];let o=s;while(o+8<=e){let sz=dv.getUint32(o),hd=8;if(sz===1){sz=dv.getUint32(o+8)*4294967296+dv.getUint32(o+12);hd=16;}else if(sz===0)sz=e-o;if(sz<hd||o+sz>e)break;out.push({type:str(moov,o+4),s:o+hd,e:o+sz});o+=sz;}return out;};
+  const find=(list,t)=>list.find(b=>b.type===t);
+  const top=kids(0,moov.length),mvhd=find(top,"mvhd");if(!mvhd)return null;
+  const movieTs=dv.getUint8(mvhd.s)===1?dv.getUint32(mvhd.s+20):dv.getUint32(mvhd.s+12);
+  for(const trak of top.filter(b=>b.type==="trak")){
+    const tk=kids(trak.s,trak.e),mdia=find(tk,"mdia");if(!mdia)continue;
+    const md=kids(mdia.s,mdia.e),hdlr=find(md,"hdlr"),mdhd=find(md,"mdhd"),minf=find(md,"minf");
+    if(!hdlr||!mdhd||!minf||str(moov,hdlr.s+8)!=="vide")continue;
+    const ts=dv.getUint8(mdhd.s)===1?dv.getUint32(mdhd.s+20):dv.getUint32(mdhd.s+12);if(!ts)return null;
+    const stblB=find(kids(minf.s,minf.e),"stbl");if(!stblB)return null;
+    const stbl=kids(stblB.s,stblB.e),stts=find(stbl,"stts"),ctts=find(stbl,"ctts");if(!stts)return null;
+    let n=0;const runs=dv.getUint32(stts.s+4);if(stts.s+8+runs*8>stts.e)return null;
+    for(let i=0;i<runs;i++)n+=dv.getUint32(stts.s+8+i*8);
+    if(n<2||n>4e6)return null;/* a fragmented file keeps its frames elsewhere */
+    const pts=new Float64Array(n);let k=0,dts=0;
+    for(let i=0;i<runs;i++){const c=dv.getUint32(stts.s+8+i*8),d=dv.getUint32(stts.s+12+i*8);for(let j=0;j<c;j++){pts[k++]=dts;dts+=d;}}
+    if(ctts){const cr=dv.getUint32(ctts.s+4);if(ctts.s+8+cr*8>ctts.e)return null;k=0;
+      for(let i=0;i<cr&&k<n;i++){const c=dv.getUint32(ctts.s+8+i*8),o=dv.getInt32(ctts.s+12+i*8);for(let j=0;j<c&&k<n;j++)pts[k++]+=o;}}
+    /* edit list: empty edits delay the picture, the first real one says which
+       frame time is shown at 0 */
+    let start=0,delay=0;const edts=find(tk,"edts"),elst=edts&&find(kids(edts.s,edts.e),"elst");
+    if(elst){const v=dv.getUint8(elst.s),cnt=dv.getUint32(elst.s+4);let o=elst.s+8;
+      for(let i=0;i<cnt;i++){let dur,mt;
+        if(v===1){dur=dv.getUint32(o)*4294967296+dv.getUint32(o+4);mt=dv.getInt32(o+8)*4294967296+dv.getUint32(o+12);o+=20;}
+        else{dur=dv.getUint32(o);mt=dv.getInt32(o+4);o+=12;}
+        if(mt<0){delay+=dur/(movieTs||ts);continue;}
+        start=mt;break;}}
+    const out=[];for(let i=0;i<n;i++){const t=(pts[i]-start)/ts+delay;if(t>-1e-7)out.push(Math.max(0,t));}
+    out.sort((a,b)=>a-b);
+    return out.length>1?Float64Array.from(out):null;
+  }
+  return null;
+}
+/* bytes of a local (blob:) or remote (Range request) file */
+async function byteReader(url){
+  if(/^(blob|data):/i.test(url)){const b=await(await fetch(url)).blob();return(a,e)=>b.slice(a,e).arrayBuffer().then(x=>new Uint8Array(x));}
+  return async(a,e)=>{const r=await fetch(url,{headers:{Range:`bytes=${a}-${e-1}`}});
+    if(r.status===416)return new Uint8Array(0);
+    if(r.status!==206){try{r.body&&r.body.cancel();}catch(x){}throw new Error("no byte ranges");}
+    return new Uint8Array(await r.arrayBuffer());};
+}
+/* {t: frame start times, d: usual frame length, f: nominal rate, vfr} */
+const frameTable=t=>{const ds=[];for(let i=1;i<t.length;i++)ds.push(t[i]-t[i-1]);ds.sort((a,b)=>a-b);
+  const d=ds[ds.length>>1]||1/30;let uneven=0;for(const x of ds)if(Math.abs(x-d)>0.0012)uneven++;
+  return{t,d,f:nearestFps(1/d),vfr:uneven>ds.length*0.01};};
+/* A frame grid g is a table ({t,d,f}) or an even grid ({f}). fIdx: the frame on
+   screen at time x; fTime: when frame k starts. Past either end of a table the
+   usual frame length carries on. */
+const fIdx=(g,x)=>{if(!g.t)return Math.floor(x*g.f+1e-4);const a=g.t,n=a.length;x+=1e-4;
+  if(x<a[0])return Math.floor((x-a[0])/g.d);
+  if(x>=a[n-1])return n-1+Math.floor((x-a[n-1])/g.d);
+  let lo=0,hi=n-1;while(hi-lo>1){const m=(lo+hi)>>1;if(a[m]<=x)lo=m;else hi=m;}return lo;};
+const fTime=(g,k)=>{if(!g.t)return k/g.f;const a=g.t,n=a.length;return k<0?a[0]+k*g.d:k>=n?a[n-1]+(k-n+1)*g.d:a[k];};
+const fSnap=(g,x,mode)=>{const k=fIdx(g,x),a=fTime(g,k);if(mode==="floor")return a;const b=fTime(g,k+1);return x-a<=b-x?a:b;};
+/* The frames the browser presents while it plays a moment of the video: their
+   timestamps give the frame rate, and check a frame table against the browser's
+   own clock (off: what to add to the table's times, null = they don't agree). */
+async function frameProbe(url,table){
   const v=document.createElement("video");v.muted=true;v.playsInline=true;v.preload="auto";
   if(/^https?:\/\//i.test(url))v.crossOrigin="anonymous";
   v.style.cssText="position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;";
   document.body.appendChild(v);
   try{
     if(!v.requestVideoFrameCallback)return null;
+    await whenVisible();
     v.src=url;
     await new Promise((res,rej)=>{v.addEventListener("loadeddata",res,{once:true});v.addEventListener("error",rej,{once:true});setTimeout(rej,15000);});
     const ts=[];
     await new Promise(res=>{let done=false;const fin=()=>{if(done)return;done=true;v.pause();res();};setTimeout(fin,4000);
-      const cb=(_n,m)=>{ts.push(m.mediaTime);if(ts.length>=20)return fin();v.requestVideoFrameCallback(cb);};
+      const cb=(_n,m)=>{ts.push(m.mediaTime);if(ts.length>=24)return fin();v.requestVideoFrameCallback(cb);};
       v.requestVideoFrameCallback(cb);v.play().catch(fin);});
     const d=[];for(let i=1;i<ts.length;i++){const x=ts[i]-ts[i-1];if(x>0.004)d.push(x);}
     if(d.length<5)return null;
     /* dropped frames show up as double steps — use the single steps */
     const mn=Math.min(...d);const one=d.filter(x=>x<mn*1.5).sort((a,b)=>a-b);
-    const raw=1/one[Math.floor(one.length/2)];
-    const std=STD_FPS.find(f=>Math.abs(f-raw)/f<0.02);
-    return std||Math.round(raw*100)/100;
+    const fps=nearestFps(1/one[Math.floor(one.length/2)]);
+    let off=null;
+    if(table){const a=table.t,near=x=>{const k=Math.max(0,Math.min(a.length-1,fIdx(table,x)));let b=a[k];if(k+1<a.length&&Math.abs(a[k+1]-x)<Math.abs(b-x))b=a[k+1];return b;};
+      /* a constant shift is fine (some files start a frame late); anything else isn't */
+      const d0=ts.map(x=>x-near(x)).sort((p,q)=>p-q),mid=d0[d0.length>>1];
+      const sh=ts.map(x=>x-mid),res=sh.map(x=>Math.abs(x-near(x)));
+      if(Math.abs(mid)<table.d*0.75&&res.filter(x=>x<0.0008).length>=res.length*0.9)off=Math.abs(mid)<1e-5?0:mid;}
+    return{fps,off};
   }catch(e){return null;}finally{try{v.pause();v.removeAttribute("src");v.load();v.remove();}catch(e){}}
+}
+/* One call per video: the frame table when the file has one and the browser agrees
+   with it, plus the nominal frame rate. off0: the shift found in an earlier session
+   (then the short playback check is skipped). */
+async function videoFrames(url,off0){
+  let table=null;
+  try{const rd=await byteReader(url);const t=rd&&await mp4FrameTimes(rd);if(t)table=frameTable(t);}catch(e){}
+  if(table&&off0!=null){if(off0)for(let i=0;i<table.t.length;i++)table.t[i]+=off0;return{fps:table.f,table,off:off0};}
+  const pr=await frameProbe(url,table);
+  if(!pr)return null;
+  if(table&&pr.off!=null){if(pr.off)for(let i=0;i<table.t.length;i++)table.t[i]+=pr.off;return{fps:table.f,table,off:pr.off};}
+  return{fps:pr.fps,table:null,off:null};
 }
 /* ═══ FILMSTRIP ═══ The pictures inside timeline clips (like CapCut). One hidden video
    per source makes them — one seek per picture, newest request first (what is on
