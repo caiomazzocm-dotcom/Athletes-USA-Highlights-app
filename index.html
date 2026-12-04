@@ -4120,15 +4120,21 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     return hit?hit.id:null;
   };
   /* ed: {label (null clears), toggleRole, roles, note, dropNote, move:"front"|"end"} — one undo step.
-     A goal/assist/top label moves the scene to the front. Returns where it moved. */
+     Any grade moves the scene to its place in the reel (goals, assists, top, good,
+     weak, then the scenes still to grade). "Good for" starts as the project player's
+     own position(s) until changed by hand. Returns where it moved. */
   const applySceneEdit=(id,ed)=>{
     const trks=tracksRef.current;const ti=trks.findIndex(t=>t.clips.some(c=>c.id===id));if(ti<0)return null;
     snapHist();
     let move=ed.move||null,src=null,sc=null;
     let clips=trks[ti].clips.map(c=>{if(c.id!==id)return c;src=c;
       sc={label:null,roles:[],tags:[],why:[],notes:[],...(migrateScene(c.scene)||{})};
-      if(ed.label!==undefined){sc.label=ed.label;if(!move&&ed.label&&sceneLabel(ed.label).rank!=null)move="front";}
-      if(ed.toggleRole)sc.roles=sc.roles.includes(ed.toggleRole)?sc.roles.filter(r=>r!==ed.toggleRole):[...sc.roles,ed.toggleRole];
+      if(ed.label!==undefined){sc.label=ed.label;if(!move&&ed.label)move="grade";}
+      /* the player's position from the profile, until the editor sets one by hand */
+      if(!sc.rolesSet&&!sc.roles.length&&!ed.toggleRole&&!(ed.roles||[]).length){const pr=projectRoles();if(pr.length)sc.roles=pr;}
+      /* the profile's position shows as chosen, so a click adds to it (or removes it) */
+      if(ed.toggleRole&&!sc.rolesSet&&!sc.roles.length)sc.roles=projectRoles();
+      if(ed.toggleRole){sc.roles=sc.roles.includes(ed.toggleRole)?sc.roles.filter(r=>r!==ed.toggleRole):[...sc.roles,ed.toggleRole];sc.rolesSet=true;}
       (ed.roles||[]).forEach(r=>{if(!sc.roles.includes(r))sc.roles=[...sc.roles,r];});
       if(ed.toggleTag)sc.tags=sc.tags.includes(ed.toggleTag)?sc.tags.filter(t=>t!==ed.toggleTag):[...sc.tags,ed.toggleTag];
       (ed.tags||[]).forEach(t=>{if(!sc.tags.includes(t))sc.tags=[...sc.tags,t];});
@@ -4158,10 +4164,12 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     const off=!label||(c.scene&&c.scene.label===label);
     const moved=applySceneEdit(id,{label:off?null:label});
     const l=sceneLabel(label);
-    setNotice(off?"Label removed.":`${l.icon} ${l.name}${moved==="front"?" — moved to the front":""}`);
+    setNotice(off?"Label removed.":`${l.icon} ${l.name}${moved==="grade"?` — moved to its place: ${GRADE_PLACE[label]}`:moved==="front"?" — moved to the front":""}`);
   };
   /* the player's position group, from the profile of the project's player */
   const projectRole=()=>{const pl=playersRef.current.find(p=>p.id===loadedProjectRef.current);return pl&&(pl.positions||[]).map(roleOfPosition).find(Boolean)||null;};
+  /* every position group on the project player's (or draft's) profile */
+  const projectRoles=()=>{const pl=playersRef.current.find(p=>p.id===loadedProjectRef.current);return[...new Set(((pl&&pl.positions)||[]).map(roleOfPosition).filter(Boolean))];};
   const sortBestFirst=()=>{const trks=tracksRef.current;if(!trks[0])return;snapHist();const role=projectRole();
     const clips=reorderV1(trks[0].clips,null,"best",tagTrackRef.current.clips,role);
     const n=trks.map((t,i)=>i===0?{...t,clips}:t);setTracks(n);recalcAll(n,tagTrackRef.current,audioTracksRef.current);
@@ -4320,7 +4328,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
       if(p.tags.length)did.push(p.tags.map(sceneTagName).join(", "));
       if(p.why.length)did.push(p.why.map(w=>{const o=SCENE_WHY.find(x=>x.id===w);return o.icon+" "+o.name;}).join(", "));
       if(p.roles.length)did.push("good for "+p.roles.join(", "));
-      if(moved)did.push(moved==="front"?"moved to the front":"moved to the end");
+      if(moved)did.push(moved==="front"?"moved to the front":moved==="grade"?"moved to its place":"moved to the end");
       if(feedback)did.push("note saved");}
     if(has("best")){api.sortBestFirst();did.push("sorted best first");}
     /* these act on the selection, so select first and run after the re-render */
@@ -5425,7 +5433,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
             </button>
           </div>
         </div>
-        {!selIsTag&&isScene(selClip)&&selClip.kind!=="image"&&(()=>{const sc=migrateScene(selClip.scene)||{};const roles=sc.roles||[];const notes=sc.notes||[];const tags=sc.tags||[];
+        {!selIsTag&&isScene(selClip)&&selClip.kind!=="image"&&(()=>{const sc=migrateScene(selClip.scene)||{};const profRoles=projectRoles();const fromProfile=!sc.rolesSet&&!(sc.roles||[]).length&&profRoles.length>0;const roles=fromProfile?profRoles:(sc.roles||[]);const notes=sc.notes||[];const tags=sc.tags||[];
           return<div style={{display:"flex",alignItems:"center",flexWrap:"wrap",gap:6,rowGap:6,padding:"5px 12px",borderTop:`1px solid ${C.s0}44`,fontSize:10}}>
             <span style={{color:C.overlay,fontSize:9,fontWeight:800,letterSpacing:1}}>SCENE</span>
             {SCENE_LABELS.map((l,i)=>{const on=sc.label===l.id;return<button key={l.id} onClick={()=>labelScene(selClip.id,l.id)} title={`${l.name} — key ${i+1}${l.rank!=null?". Moves the scene to the front of the reel.":""}`}
@@ -5443,7 +5451,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
               return others>0&&<button onClick={()=>applyWhyToSource(selClip)} title="The setting is usually the same for the whole game — give these reasons to every scene from this video"
                 style={{background:"transparent",border:"1px dashed #f59e0b",borderRadius:10,padding:"1px 8px",color:"#fcd34d",cursor:"pointer",fontSize:9,fontWeight:700,whiteSpace:"nowrap"}}>→ all {others} scene{others===1?"":"s"} from this video</button>;})()}
             <div style={{width:1,height:14,background:C.s0,margin:"0 4px"}}/>
-            <span style={{color:C.overlay,fontSize:9,fontWeight:700,whiteSpace:"nowrap"}}>Good for</span>
+            <span title={profRoles.length?`From the profile: ${profRoles.map(r=>ROLE_NAME[r]).join(", ")}. Every scene you grade gets it — click to change one scene.`:"Which positions this scene is good for"} style={{color:C.overlay,fontSize:9,fontWeight:700,whiteSpace:"nowrap"}}>Good for{fromProfile?" (profile)":""}</span>
             {SCENE_ROLES.map(([r,name])=>{const on=roles.includes(r);return<button key={r} onClick={()=>applySceneEdit(selClip.id,{toggleRole:r})} title={name}
               style={{background:on?C.blue+"44":"transparent",border:`1px solid ${on?C.blue:C.s1}`,borderRadius:10,padding:"1px 7px",color:on?"#fff":C.overlay,cursor:"pointer",fontSize:9,fontWeight:700}}>{r}</button>;})}
             {notes.length>0&&<><div style={{width:1,height:14,background:C.s0,margin:"0 4px"}}/>
@@ -6843,6 +6851,8 @@ const ROLE_ORDER={
   CB:["defense","header","longball","pass","dribble","shot","corner","freekick"],
   GK:["save","longball","pass","penalty","defense"],
 };
+/* where a grade puts a scene (shown when grading) */
+const GRADE_PLACE={goal:"with the goals, at the front",assist:"after the goals",top:"after the goals and assists",good:"after the top scenes",weak:"after the good scenes, before the ones still to grade"};
 const ROLE_NAME={ST:"striker",W:"winger",AM:"number 10",CM:"central midfielder",DM:"defensive midfielder",FB:"full back",CB:"centre back",GK:"goalkeeper"};
 const roleRank=(c,role)=>{const o=ROLE_ORDER[role];if(!o)return 0;const tg=(migrateScene(c.scene)||{}).tags||[];let best=o.length;tg.forEach(t=>{const i=o.indexOf(t);if(i>=0&&i<best)best=i;});return best;};
 const SCENE_ROLES=[["GK","Goalkeeper"],["CB","Center back"],["FB","Full back"],["DM","Defensive mid"],["CM","Central mid"],["AM","Number 10"],["W","Winger"],["ST","Striker"]];
@@ -6869,6 +6879,13 @@ const reorderV1=(clips,id,move,tagClips,role)=>{
     const tgt=body.find(c=>c.id===id);if(!tgt)return clips;
     order=body.filter(c=>c.id!==id);
     if(move==="end")order.push(tgt);
+    else if(move==="grade"){
+      /* the graded scenes lead the reel in tier order (goals, assists, top, good,
+         weak); a newly graded one goes last of its tier, in front of the scenes
+         still to grade. Inside a tier the editor's order is kept. */
+      const r=sortRank(tgt);
+      if(r>=5)order.splice(body.indexOf(tgt),0,tgt);
+      else{let k=0;for(let i=0;i<order.length&&sortRank(order[i])<5;i++){if(sortRank(order[i])<=r)k=i+1;}order.splice(k,0,tgt);}}
     else{const r=frontRank(tgt);let k=0;
       if(r!=null)for(let i=0;i<order.length&&frontRank(order[i])!=null;i++){if(frontRank(order[i])<=r)k=i+1;}
       order.splice(k,0,tgt);}
