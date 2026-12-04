@@ -4540,7 +4540,8 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
           vel.style.opacity="1";vel.style.zIndex="2";vel.style.pointerEvents="auto";
           vel.volume=vol;vel._want=Math.max(0,seekTo);
           /* paused: the exact frame; playing: only fix real drift */
-          if(Math.abs(vel.currentTime-seekTo)>(shouldPlay?0.15:0.01))vel.currentTime=Math.max(0,seekTo);
+          if(shouldPlay){if(Math.abs(vel.currentTime-seekTo)>0.15)vel.currentTime=Math.max(0,seekTo);}
+          else seekLatest(vel,Math.max(0,seekTo),0.01);
           vel.playbackRate=shouldPlay?playRate:1;
           if(shouldPlay&&vel.paused)vel.play().catch(()=>{});
           if(!shouldPlay&&!vel.paused)vel.pause();
@@ -4599,7 +4600,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
         vel.volume=vol;
         if(!vel.paused)vel.pause();vel._want=Math.max(0,vt);
         /* within ~a quarter frame — anything looser and a one-frame step never shows */
-        if(Math.abs(vel.currentTime-vt)>0.01)vel.currentTime=Math.max(0,vt);
+        seekLatest(vel,Math.max(0,vt),0.01);
         activeVideoRef.current=vel;
         Object.entries(pool).forEach(([cid,v2])=>{if(cid!==clip.id){v2.style.opacity="0";v2.style.zIndex="0";v2.style.pointerEvents="none";if(!v2.paused)v2.pause();}});
       }
@@ -4641,14 +4642,57 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
 
   /* Lands at the start of the target frame (+2 ms), so the preview shows exactly that
      frame, the line sits on its tick and a cut there starts on it. Without a measured rate: 1/30s. */
-  const frameStep=n=>{
-    const ph=playheadRef.current,end=contentEnd||tlDur,clamp=x=>Math.max(0,Math.min(end,x));
+  /* ═══ FRAME STEPPING ═══ ← → one frame, Shift ten (also , and .), ↑ ↓ the
+     previous / next cut — like CapCut, Final Cut Pro and Premiere Pro. A step moves
+     one real frame of the clip under the playhead; across a cut it lands on the
+     first frame of the next clip (or the last of the one before) — none skipped,
+     none shown twice; a freeze is stepped through in 1/30 s and never jumped over. */
+  const tlOf=(c,src)=>{let fz=0;for(const tg of tagTrackRef.current.clips)if(tg.clipId===c.id&&tg.duration>0&&tg.sourceTime>=c.clipStart&&tg.sourceTime<c.clipEnd&&tg.sourceTime<src)fz+=tg.duration;return c.trackStart+(src-c.clipStart)+fz;};
+  const clipEndTl=c=>c.trackStart+(c.clipEnd-c.clipStart)+clipFreezeDur(c,tagTrackRef.current.clips);
+  const stepOnce=(ph,dir)=>{
+    const end=contentEnd||tlDur,F=1/30;
+    /* inside a freeze: 1/30 s at a time, out at either end */
+    const fz=findActiveTag(ph);
+    if(fz&&fz.duration>0){const a=fz._tlStart,e=a+fz.duration;
+      if(dir>0)return ph+F<e-1e-4?ph+F:e+FRAME_IN;
+      if(ph-F>=a)return ph-F;
+      /* out of the freeze backwards: onto the start of the video frame just before it */
+      const b=Math.max(0,a-1e-4),pc=findActiveClip(b),pg=gridOf(pc);
+      if(!pc||!pg)return b;
+      const ps=pc.clipStart+(b-pc.trackStart-freezeOffset(pc,b));return Math.min(b,tlOf(pc,fTime(pg,fIdx(pg,ps)))+FRAME_IN);}
     const c=findActiveClip(ph),g=gridOf(c);
-    if(!c||!g){setPlayhead(clamp(ph+n/30));return;}
-    const fo=freezeOffset(c,ph);const k=fIdx(g,c.clipStart+(ph-c.trackStart-fo))+n;const ns=fTime(g,k)+FRAME_IN;
-    if(ns<c.clipStart||ns>=c.clipEnd){setPlayhead(clamp(ph+n/g.f));return;}
-    setPlayhead(clamp(c.trackStart+fo+(ns-c.clipStart)));
-  };
+    if(!c||!g)return Math.max(0,Math.min(end,ph+dir*F));
+    const fo=freezeOffset(c,ph),src=c.clipStart+(ph-c.trackStart-fo);
+    const k=fIdx(g,src)+dir,ns=fTime(g,k);
+    let t;
+    if(ns>=c.clipEnd-1e-6){/* past this piece: the first frame of whatever follows */
+      t=clipEndTl(c)+FRAME_IN;}
+    else if(ns<c.clipStart-1e-6){/* before it: the last frame of the piece before */
+      const prev=findActiveClip(c.trackStart-1e-3),pg=gridOf(prev);
+      if(!prev)return Math.max(0,c.trackStart-F);
+      if(!pg)return Math.max(0,c.trackStart-F);
+      /* its last frame is the one that starts before its end (fIdx rounds up by 0.1 ms) */
+      let pk=fIdx(pg,prev.clipEnd-0.0015);while(pk>0&&fTime(pg,pk)>=prev.clipEnd-1e-6)pk--;
+      t=tlOf(prev,Math.max(prev.clipStart,fTime(pg,pk)))+FRAME_IN;}
+    else t=tlOf(c,ns)+FRAME_IN;
+    /* a freeze between here and there is entered, not jumped over */
+    for(const tg of resolvedTags){if(!(tg.duration>0))continue;const a=tg._tlStart,e=a+tg.duration;
+      if(dir>0&&a>ph+1e-4&&a<t-1e-4)t=a+FRAME_IN;
+      if(dir<0&&e<=ph+1e-4&&e>t+1e-4)t=Math.max(a,e-F)+FRAME_IN/2;}
+    return Math.max(0,Math.min(end,t));};
+  /* keep the playhead on screen after a keyboard move */
+  const showPlayhead=t=>{const sc=tlScrollRef.current;if(!sc)return;const x=t*zoom;if(x<sc.scrollLeft+40||x>sc.scrollLeft+sc.clientWidth-40)sc.scrollLeft=Math.max(0,x-sc.clientWidth/2);};
+  const frameStep=(n,base)=>{let ph=typeof base==="number"?base:playheadRef.current;const dir=n<0?-1:1;
+    for(let i=0;i<Math.abs(n);i++){const nx=stepOnce(ph,dir);if(Math.abs(nx-ph)<1e-6)break;ph=nx;}
+    setPlayhead(ph);showPlayhead(ph);};
+  /* ↑ ↓: the previous / next cut on the main track, on its first frame */
+  const jumpCut=(dir,base)=>{const ph=typeof base==="number"?base:playheadRef.current;
+    const v1=(tracksRef.current[0]&&tracksRef.current[0].clips)||[];const edges=[0];
+    v1.forEach(c=>{edges.push(c.trackStart,clipEndTl(c));});
+    const cand=[...new Set(edges.map(x=>+x.toFixed(6)))].sort((a,b)=>a-b).filter(x=>dir>0?x>ph+1e-3:x<ph-FRAME_IN-1e-3);
+    if(!cand.length)return;const t=dir>0?cand[0]:cand[cand.length-1];const end=contentEnd||tlDur;
+    const to=Math.min(end,t+(t<end?FRAME_IN:0));setPlayhead(to);showPlayhead(to);};
+
   voiceApiRef.current={frameStep,detachAudio,start:startVoice,stop:stopVoice,dictate,command:voiceCommand,togglePlay,undo,redo,delClip,splitScenes,freezeAndTag:()=>freezeAndTag(skimAt()),sortBestFirst,
     labelKey:n=>{const id=sceneTargetId();if(!id)return false;labelScene(id,n?SCENE_LABELS[n-1].id:null);return true;},
     cutAtPlayhead:()=>{const ph=editAt(),tg=tagTrackRef.current.clips;for(const t of [...tracksRef.current,...audioTracksRef.current])for(const c of t.clips){const d=c.clipEnd-c.clipStart+(c.isAudio?0:clipFreezeDur(c,tg));if(ph>c.trackStart&&ph<c.trackStart+d){cutClip(t.id,c.id,ph);return;}}}};
@@ -4701,12 +4745,18 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     else if(e.key==="k"||e.key==="K"){e.preventDefault();shuttle(0);}
     /* , and . step one frame of the clip under the playhead (Shift: ten). By key
        position, so it works on German and US keyboards alike. */
-    else if(e.code==="Comma"||e.code==="Period"){e.preventDefault();
-      if(playingRef.current)stopPlayback("frame step");
-      voiceApiRef.current.frameStep((e.shiftKey?10:1)*(e.code==="Comma"?-1:1));}
+    else if(e.code==="Comma"||e.code==="Period"||e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();
+      const was=playingRef.current,base=was?posRef.current:playheadRef.current;
+      if(was)stopPlayback("frame step");
+      /* the keyboard has the playhead now: the skimmer steps aside until the mouse moves,
+         so ⌘B after stepping cuts where you stepped to */
+      skimEnd();
+      frameStep((e.shiftKey?10:1)*(e.code==="Comma"||e.key==="ArrowLeft"?-1:1),base);}
+    else if(e.key==="ArrowUp"||e.key==="ArrowDown"){e.preventDefault();
+      const was=playingRef.current,base=was?posRef.current:playheadRef.current;
+      if(was)stopPlayback("jump to cut");
+      skimEnd();jumpCut(e.key==="ArrowUp"?-1:1,base);}
     else if(e.key==="Delete"||e.key==="Backspace"){e.preventDefault();delClip();}
-    else if(e.key==="ArrowLeft"){e.preventDefault();setPlayhead(p=>Math.max(0,p-1));}
-    else if(e.key==="ArrowRight"){e.preventDefault();setPlayhead(p=>Math.min(contentEnd||tlDur,p+1));}
     else if(e.key==="n"||e.key==="N")setSnapOn(p=>!p);
     else if(e.key==="m"||e.key==="M")setMagnetOn(p=>!p);
     /* S works like the Spotlight only button: it waits for the click on the player */
@@ -5488,9 +5538,7 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
     if(cont){const pr=propsAt(clipPropsRef.current[on]||{},src),k=pr.scale||1;cont.style.transform=`translate(${(pr.panX||0)*(k-1)/2}%, ${(pr.panY||0)*(k-1)/2}%) scale(${k})`;cont.style.filter="";}
     if(!v.paused)v.pause();
     /* a jump still running: remember only the newest target and go there after it */
-    if(!v._skimHook){v._skimHook=true;v.addEventListener("seeked",()=>{const n=v._skimNext;v._skimNext=null;if(n!=null&&Math.abs(v.currentTime-n)>0.004)v.currentTime=n;});}
-    if(v.seeking){v._skimNext=src;return;}
-    if(Math.abs(v.currentTime-src)>0.004)v.currentTime=src;};
+    seekLatest(v,src);};
   /* at most one preview jump per screen frame (or per 40 ms when frames aren't drawn) */
   const skimPreview=t=>{skimWantRef.current=t;if(skimTimerRef.current)return;let done=false;
     const go=()=>{if(done)return;done=true;skimTimerRef.current=0;skimShowFrame(skimWantRef.current);};
@@ -5940,7 +5988,8 @@ function StudioApp({players:cloudPlayers,onLogout,onRefreshPlayers,onUpdatePlaye
         <span style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>Space Play</span>
         <span style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>J K L Speed</span>
         <span style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>Q W Trim</span>
-        <span style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>, . Frame</span>
+        <span title="← → one frame · Shift: ten · , and . work too" style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>← → Frame</span>
+        <span title="↑ ↓ jump to the previous / next cut" style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>↑ ↓ Cut</span>
         <span style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>F Freeze+Tag</span>
         <span style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>N Snap</span>
         <span style={{background:C.s0,padding:"2px 6px",borderRadius:3}}>M Magnet</span>
@@ -6496,6 +6545,14 @@ async function sceneStills(url,times){
   }catch(e){}finally{try{v.pause();v.removeAttribute("src");v.load();v.remove();}catch(e){}}
   return out;
 }
+/* Seek a paused video to t without piling up jumps: while one is still running, only
+   the newest target is kept and taken when it lands. Holding an arrow key (about 30
+   steps a second) used to restart the jump each time, so the picture lagged behind
+   or showed nothing until the key was let go. */
+const seekLatest=(v,t,tol=0.004)=>{if(!v)return;
+  if(!v._latestHook){v._latestHook=true;v.addEventListener("seeked",()=>{const n=v._latest;v._latest=null;if(n!=null&&Math.abs(v.currentTime-n)>tol)v.currentTime=n;});}
+  if(v.seeking){v._latest=t;return;}
+  v._latest=null;if(Math.abs(v.currentTime-t)>tol)v.currentTime=t;};
 /* ═══ FRAME TIMES ═══
    Where every frame of a video really starts. Cuts, trims, frame steps and Split
    scenes all land on these, so a cut never leaves a stray frame of the neighbouring
